@@ -41,7 +41,6 @@ class RestCollector(BaseCollector):
         self.base_url = base_url
         self.max_retries = max_retries
         self.exponential_base = exponential_base
-        self.processed_requests = 0
 
         self._max_poll_duration = sum(self.exponential_base**i for i in range(self.max_retries))
         self._last_poll_times: dict[str, float] = {}
@@ -122,7 +121,7 @@ class RestCollector(BaseCollector):
                     response_time = datetime.now(UTC)
                     json_line = json.dumps(response_data) + "\n"
                     file_handler.write(response_time, json_line.encode("utf-8"))
-                    self.processed_requests += 1
+                    self.items_processed += 1
 
                 wait_time = endpoint.polling_interval - (time.monotonic() - iter_start)
                 if await wait_with_timeout(self._stop_event.wait(), max(0, wait_time)):

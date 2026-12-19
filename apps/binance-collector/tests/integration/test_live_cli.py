@@ -53,7 +53,7 @@ async def auto_stop_collect_stream(self: StreamCollector) -> None:
 
     # Wait for at least 2 messages or timeout
     for _ in range(100):  # 10 seconds max
-        if self.processed_messages >= 2:
+        if self.items_processed >= 2:
             break
         await asyncio.sleep(0.1)
 
@@ -70,7 +70,7 @@ async def auto_stop_collect_rest(self: RestCollector) -> None:
 
     # Wait for at least 2 requests or timeout
     for _ in range(100):  # 10 seconds max
-        if self.processed_requests >= 2:
+        if self.items_processed >= 2:
             break
         await asyncio.sleep(0.1)
 

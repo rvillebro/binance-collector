@@ -127,7 +127,7 @@ def test_collect_stream_success(
     mock_instance.streams = [MagicMock(name="btcusdt_trades")]
     mock_instance.refresh_interval = 3600
     mock_instance.total_bytes_written = 100
-    mock_instance.processed_messages = 10
+    mock_instance.items_processed = 10
     mock_collector.return_value = mock_instance
 
     result = runner.invoke(app, ["stream", str(valid_stream_config)])
@@ -154,7 +154,7 @@ def test_collect_rest_success(
     mock_instance.collect = AsyncMock()
     mock_instance.endpoints = [MagicMock(name="ticker", polling_interval=60)]
     mock_instance.total_bytes_written = 200
-    mock_instance.processed_requests = 5
+    mock_instance.items_processed = 5
     mock_collector.return_value = mock_instance
 
     result = runner.invoke(app, ["rest", str(valid_rest_config)])
@@ -186,7 +186,7 @@ def test_collect_stream_out_dir_option(
     mock_instance.streams = [MagicMock(name="btcusdt_trades")]
     mock_instance.refresh_interval = 3600
     mock_instance.total_bytes_written = 0
-    mock_instance.processed_messages = 0
+    mock_instance.items_processed = 0
     mock_collector.return_value = mock_instance
 
     result = runner.invoke(app, ["stream", str(valid_stream_config), "--out-dir", str(out_dir)])
@@ -218,7 +218,7 @@ def test_collect_rest_out_dir_option(
     mock_instance.collect = AsyncMock()
     mock_instance.endpoints = [MagicMock(name="ticker", polling_interval=60)]
     mock_instance.total_bytes_written = 0
-    mock_instance.processed_requests = 0
+    mock_instance.items_processed = 0
     mock_collector.return_value = mock_instance
 
     result = runner.invoke(app, ["rest", str(valid_rest_config), "-o", str(out_dir)])

@@ -36,7 +36,6 @@ class StreamCollector(BaseCollector):
         self.streams = streams
         self.base_url = base_url
         self.refresh_interval = refresh_interval
-        self.processed_messages = 0
         self._stale_timeouts: dict[str, float] = {}
 
         self._streamer: BinanceWebsocketStreamer | None = None
@@ -131,7 +130,7 @@ class StreamCollector(BaseCollector):
                         # Save raw payload as JSONL (maintaining compatibility)
                         json_line = json.dumps(raw_payload) + "\n"
                         file_handler.write(event_time, json_line.encode("utf-8"))
-                        self.processed_messages += 1
+                        self.items_processed += 1
 
                     except Exception:
                         logger.exception("StreamCollector message processing error")

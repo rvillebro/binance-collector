@@ -130,7 +130,7 @@ def collect_rest(
                         [
                             f"Polling {len(collector.endpoints)} endpoints",
                             elapsed_str,
-                            f"{collector.processed_requests:,} requests",
+                            f"{collector.items_processed:,} requests",
                             f"{bytes_written} written",
                         ]
                     )
@@ -143,7 +143,7 @@ def collect_rest(
             print_end_message(
                 console,
                 start_time_monotonic,
-                collector.processed_requests,
+                collector.items_processed,
                 collector.total_bytes_written,
                 items_label="Requests",
                 rate_label="req/sec",
@@ -151,7 +151,7 @@ def collect_rest(
         else:
             logger.info(
                 "Collection complete: %d requests, %s written",
-                collector.processed_requests,
+                collector.items_processed,
                 format_bytes(collector.total_bytes_written),
             )
 
@@ -256,7 +256,7 @@ def collect_stream(
                         [
                             f"Collecting {len(collector.streams)} streams",
                             elapsed_str,
-                            f"{collector.processed_messages:,} messages",
+                            f"{collector.items_processed:,} messages",
                             f"{bytes_written} written",
                         ]
                     )
@@ -269,7 +269,7 @@ def collect_stream(
             print_end_message(
                 console,
                 start_time_monotonic,
-                collector.processed_messages,
+                collector.items_processed,
                 collector.total_bytes_written,
                 items_label="Streams",
                 rate_label="msg/sec",
@@ -277,7 +277,7 @@ def collect_stream(
         else:
             logger.info(
                 "Collection complete: %d messages, %s written",
-                collector.processed_messages,
+                collector.items_processed,
                 format_bytes(collector.total_bytes_written),
             )
 

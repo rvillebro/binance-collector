@@ -27,6 +27,8 @@ class BaseCollector(ABC):
         self.connection_limit = connection_limit
         self.connection_limit_per_host = connection_limit_per_host
 
+        self.items_processed = 0  # records written so far: REST responses or stream messages
+
         self._stop_event = asyncio.Event()
         self.file_handlers: dict[str, DatetimeFileHandler] = {}
         self._session: aiohttp.ClientSession | None = None
