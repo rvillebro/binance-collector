@@ -1,9 +1,12 @@
 import json
 import pathlib
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from binance_collector.cli import app
+from binance_collector.collector.rest import RestCollector
+from binance_collector.collector.stream import StreamCollector
+from binance_collector.runner import RunProfile
 from typer.testing import CliRunner
 
 runner = CliRunner()
@@ -97,132 +100,60 @@ def test_collect_rest_invalid_schema(invalid_schema_config: pathlib.Path) -> Non
     assert result.exit_code == 1
 
 
-# Mocked Success Tests
+# Command wiring: each command builds its collector and profile, then hands both to the runner
 
 
-@pytest.fixture
-def mock_watchdog() -> MagicMock:
-    watchdog = MagicMock()
-    watchdog.start = AsyncMock()
-    watchdog.stop = AsyncMock()
-    return watchdog
+def _run_args(run: AsyncMock) -> tuple[object, RunProfile, pathlib.Path]:
+    run.assert_awaited_once()
+    assert run.await_args is not None
+    collector, profile, out_dir, _console = run.await_args.args
+    return collector, profile, out_dir
 
 
-@patch("binance_collector.cli.AsyncWatchdog")
-@patch("binance_collector.cli.SystemdManager")
-@patch("binance_collector.cli.StreamCollector")
-@patch("binance_collector.cli.register_signal_handlers")
-def test_collect_stream_success(
-    mock_signals: MagicMock,
-    mock_collector: MagicMock,
-    mock_systemd_cls: MagicMock,
-    mock_watchdog_cls: MagicMock,
-    mock_watchdog: MagicMock,
-    valid_stream_config: pathlib.Path,
-) -> None:
-    mock_watchdog_cls.return_value = mock_watchdog
-
-    mock_instance = MagicMock()
-    mock_instance.collect = AsyncMock()
-    mock_instance.streams = [MagicMock(name="btcusdt_trades")]
-    mock_instance.refresh_interval = 3600
-    mock_instance.total_bytes_written = 100
-    mock_instance.items_processed = 10
-    mock_collector.return_value = mock_instance
-
-    result = runner.invoke(app, ["stream", str(valid_stream_config)])
-    assert result.exit_code == 0
-    mock_collector.assert_called_once()
-    mock_instance.collect.assert_called_once()
-
-
-@patch("binance_collector.cli.AsyncWatchdog")
-@patch("binance_collector.cli.SystemdManager")
-@patch("binance_collector.cli.RestCollector")
-@patch("binance_collector.cli.register_signal_handlers")
-def test_collect_rest_success(
-    mock_signals: MagicMock,
-    mock_collector: MagicMock,
-    mock_systemd_cls: MagicMock,
-    mock_watchdog_cls: MagicMock,
-    mock_watchdog: MagicMock,
-    valid_rest_config: pathlib.Path,
-) -> None:
-    mock_watchdog_cls.return_value = mock_watchdog
-
-    mock_instance = MagicMock()
-    mock_instance.collect = AsyncMock()
-    mock_instance.endpoints = [MagicMock(name="ticker", polling_interval=60)]
-    mock_instance.total_bytes_written = 200
-    mock_instance.items_processed = 5
-    mock_collector.return_value = mock_instance
-
-    result = runner.invoke(app, ["rest", str(valid_rest_config)])
-    assert result.exit_code == 0
-    mock_collector.assert_called_once()
-    mock_instance.collect.assert_called_once()
-
-
-@patch("binance_collector.cli.AsyncWatchdog")
-@patch("binance_collector.cli.SystemdManager")
-@patch("binance_collector.cli.StreamCollector")
-@patch("binance_collector.cli.register_signal_handlers")
-def test_collect_stream_out_dir_option(
-    mock_signals: MagicMock,
-    mock_collector: MagicMock,
-    mock_systemd_cls: MagicMock,
-    mock_watchdog_cls: MagicMock,
-    mock_watchdog: MagicMock,
-    valid_stream_config: pathlib.Path,
-    tmp_path: pathlib.Path,
+@patch("binance_collector.cli.run", new_callable=AsyncMock)
+def test_collect_stream_hands_collector_to_runner(
+    run: AsyncMock, valid_stream_config: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
     out_dir = tmp_path / "out"
     out_dir.mkdir()
 
-    mock_watchdog_cls.return_value = mock_watchdog
-
-    mock_instance = MagicMock()
-    mock_instance.collect = AsyncMock()
-    mock_instance.streams = [MagicMock(name="btcusdt_trades")]
-    mock_instance.refresh_interval = 3600
-    mock_instance.total_bytes_written = 0
-    mock_instance.items_processed = 0
-    mock_collector.return_value = mock_instance
-
     result = runner.invoke(app, ["stream", str(valid_stream_config), "--out-dir", str(out_dir)])
+
     assert result.exit_code == 0
-    # Check that out_dir was passed to collector
-    args, kwargs = mock_collector.call_args
-    assert kwargs["out_dir"] == out_dir
+    collector, profile, run_out_dir = _run_args(run)
+    assert isinstance(collector, StreamCollector)
+    assert collector.out_dir == out_dir == run_out_dir
+    assert collector.refresh_interval == 3600
+    assert [s.name for s in collector.streams] == ["btcusdt_trades"]
+    assert profile.activity == "Collecting 1 streams"
+    assert profile.noun == "messages"
+    assert profile.item_lines == ["[cyan]btcusdt_trades[/cyan]"]
+    assert profile.extra_banner_lines == ["⏱️ [bold]Websocket refresh interval:[/bold] 1.0 hours"]
 
 
-@patch("binance_collector.cli.AsyncWatchdog")
-@patch("binance_collector.cli.SystemdManager")
-@patch("binance_collector.cli.RestCollector")
-@patch("binance_collector.cli.register_signal_handlers")
-def test_collect_rest_out_dir_option(
-    mock_signals: MagicMock,
-    mock_collector: MagicMock,
-    mock_systemd_cls: MagicMock,
-    mock_watchdog_cls: MagicMock,
-    mock_watchdog: MagicMock,
-    valid_rest_config: pathlib.Path,
-    tmp_path: pathlib.Path,
+@patch("binance_collector.cli.run", new_callable=AsyncMock)
+def test_collect_rest_hands_collector_to_runner(
+    run: AsyncMock, valid_rest_config: pathlib.Path, tmp_path: pathlib.Path
 ) -> None:
     out_dir = tmp_path / "out_rest"
     out_dir.mkdir()
 
-    mock_watchdog_cls.return_value = mock_watchdog
-
-    mock_instance = MagicMock()
-    mock_instance.collect = AsyncMock()
-    mock_instance.endpoints = [MagicMock(name="ticker", polling_interval=60)]
-    mock_instance.total_bytes_written = 0
-    mock_instance.items_processed = 0
-    mock_collector.return_value = mock_instance
-
     result = runner.invoke(app, ["rest", str(valid_rest_config), "-o", str(out_dir)])
+
     assert result.exit_code == 0
-    # Check that out_dir was passed to collector
-    args, kwargs = mock_collector.call_args
-    assert kwargs["out_dir"] == out_dir
+    collector, profile, run_out_dir = _run_args(run)
+    assert isinstance(collector, RestCollector)
+    assert collector.out_dir == out_dir == run_out_dir
+    assert [e.name for e in collector.endpoints] == ["ticker"]
+    assert profile.activity == "Polling 1 endpoints"
+    assert profile.noun == "requests"
+    assert profile.item_lines == ["[cyan]ticker[/cyan] (60.0s)"]
+
+
+@patch("binance_collector.cli.run", new_callable=AsyncMock)
+def test_collect_defaults_out_dir_to_cwd(run: AsyncMock, valid_rest_config: pathlib.Path) -> None:
+    result = runner.invoke(app, ["rest", str(valid_rest_config)])
+
+    assert result.exit_code == 0
+    _collector, _profile, out_dir = _run_args(run)
+    assert out_dir == pathlib.Path.cwd()

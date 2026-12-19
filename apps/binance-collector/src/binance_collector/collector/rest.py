@@ -3,6 +3,7 @@ import json
 import logging
 import pathlib
 import time
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -10,11 +11,19 @@ import aiohttp
 
 from binance_collector.collector.base import BaseCollector
 from binance_collector.config import RestCollectorConfig, RestEndpointConfig
-from binance_collector.helpers import wait_with_timeout
 
 __all__ = ["RestCollector", "RestEndpointConfig"]
 
 logger = logging.getLogger(__name__)
+
+
+async def wait_with_timeout(fut: Awaitable[Any], timeout: float) -> bool:
+    """Wait for *fut*; return True if it completed within *timeout* seconds, False if it timed out."""
+    try:
+        await asyncio.wait_for(fut, timeout=timeout)
+    except TimeoutError:
+        return False
+    return True
 
 
 class RestCollector(BaseCollector):
