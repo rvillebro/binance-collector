@@ -1,0 +1,191 @@
+import asyncio
+import json
+import logging
+import pathlib
+import time
+from datetime import UTC, datetime
+from typing import Any, cast
+
+import aiohttp
+
+from binance_collector.collector.base import BaseCollector
+from binance_collector.config import RestCollectorConfig, RestEndpointConfig
+from binance_collector.helpers import wait_with_timeout
+
+__all__ = ["RestCollector", "RestEndpointConfig"]
+
+logger = logging.getLogger(__name__)
+
+
+class RestCollector(BaseCollector):
+    """Handles data collection from multiple REST endpoints and writing to separate files."""
+
+    def __init__(
+        self,
+        endpoints: list[RestEndpointConfig],
+        out_dir: str | pathlib.Path,
+        base_url: str = RestCollectorConfig.model_fields["base_url"].default,
+        timeout: int = RestCollectorConfig.model_fields["timeout"].default,
+        max_retries: int = RestCollectorConfig.model_fields["max_retries"].default,
+        exponential_base: int = RestCollectorConfig.model_fields["exponential_base"].default,
+        connection_limit: int = RestCollectorConfig.model_fields["connection_limit"].default,
+        connection_limit_per_host: int = RestCollectorConfig.model_fields["connection_limit_per_host"].default,
+    ) -> None:
+        super().__init__(
+            out_dir=out_dir,
+            timeout=timeout,
+            connection_limit=connection_limit,
+            connection_limit_per_host=connection_limit_per_host,
+        )
+        self.endpoints = endpoints
+        self.base_url = base_url
+        self.max_retries = max_retries
+        self.exponential_base = exponential_base
+        self.processed_requests = 0
+
+        self._max_poll_duration = sum(self.exponential_base**i for i in range(self.max_retries))
+        self._last_poll_times: dict[str, float] = {}
+        self._active_endpoints: dict[str, bool] = {}
+
+        for ep in self.endpoints:
+            self._register_file_handler(ep.path, ep.name, ep.file_pattern, ep.dt_format, ep.dt_timezone)
+
+    def health_check(self) -> bool:
+        """Check if all endpoints are healthy.
+
+        Returns
+        -------
+        bool
+            True if all endpoints are healthy, False otherwise.
+        """
+        current_time = time.monotonic()
+        for ep in self.endpoints:
+            last_time = self._last_poll_times.get(ep.name)
+
+            if last_time is None:
+                logger.error("Endpoint %s stale: never started", ep.name)
+                return False
+
+            staleness = current_time - last_time
+            if not self._active_endpoints.get(ep.name, False):
+                threshold = 2 * ep.start_delay + 60
+            else:
+                threshold = 2 * ep.polling_interval + self._max_poll_duration + 60
+
+            if staleness > threshold:
+                logger.error(
+                    "Endpoint %s stale: %.1fs since last update (threshold: %.1fs)",
+                    ep.name,
+                    staleness,
+                    threshold,
+                )
+                return False
+        return True
+
+    async def collect(self) -> None:
+        """Collect data from REST endpoints and route to appropriate file handlers."""
+        try:
+            polling_tasks = []
+
+            for ep in self.endpoints:
+                task = asyncio.create_task(
+                    self._collect_endpoint(ep),
+                    name=f"poll-{ep.name}",
+                )
+                polling_tasks.append(task)
+
+            await asyncio.gather(*polling_tasks, return_exceptions=True)
+        except asyncio.CancelledError:
+            logger.debug("RestCollector cancelled")
+        except Exception:
+            logger.exception("RestCollector error")
+        finally:
+            if self._session is not None:
+                await self._session.close()
+            self._close_handlers()
+
+    async def _collect_endpoint(self, endpoint: RestEndpointConfig) -> None:
+        """Collect data from a single endpoint with optional initial delay for spreading calls."""
+        self._last_poll_times[endpoint.name] = time.monotonic()
+        if endpoint.start_delay > 0 and await wait_with_timeout(self._stop_event.wait(), endpoint.start_delay):
+            return
+        self._active_endpoints[endpoint.name] = True
+        try:
+            file_handler = self.file_handlers.get(endpoint.path)
+            if not file_handler:
+                raise ValueError(f"No file handler found for endpoint '{endpoint.name}' ('{endpoint.path}')")
+            while not self._stop_event.is_set():
+                iter_start = time.monotonic()
+                response_data = await self._poll_endpoint(endpoint)
+                if response_data:
+                    self._last_poll_times[endpoint.name] = time.monotonic()
+                    response_time = datetime.now(UTC)
+                    json_line = json.dumps(response_data) + "\n"
+                    file_handler.write(response_time, json_line.encode("utf-8"))
+                    self.processed_requests += 1
+
+                wait_time = endpoint.polling_interval - (time.monotonic() - iter_start)
+                if await wait_with_timeout(self._stop_event.wait(), max(0, wait_time)):
+                    break
+        except asyncio.CancelledError:
+            logger.debug(
+                "RestCollector endpoint '%s' ('%s') cancelled",
+                endpoint.name,
+                endpoint.path,
+            )
+        except Exception:
+            logger.exception(
+                "RestCollector endpoint '%s' ('%s') error",
+                endpoint.name,
+                endpoint.path,
+            )
+            raise
+
+    async def _poll_endpoint(self, endpoint: RestEndpointConfig) -> dict[str, Any] | None:
+        """Poll a single endpoint with retry logic and return the JSON response."""
+        url = f"{self.base_url}/{endpoint.path}"
+
+        for attempt in range(self.max_retries + 1):
+            try:
+                async with self.session.get(url) as response:
+                    if 200 <= response.status < 300:
+                        data = await response.json()
+                        return cast(dict[str, Any], data)
+
+                    if response.status == 429:
+                        delay = float(response.headers.get("Retry-After", 60.0))
+                    elif 500 <= response.status < 600:
+                        delay = float(self.exponential_base**attempt)
+                    else:
+                        logger.warning(
+                            "REST request failed with status %d: %s",
+                            response.status,
+                            response.reason,
+                        )
+                        return None
+
+            except (TimeoutError, aiohttp.ClientError) as e:
+                delay = float(self.exponential_base**attempt)
+                logger.warning(
+                    "Connection error for endpoint '%s' (attempt %d/%d): %s",
+                    endpoint.name,
+                    attempt + 1,
+                    self.max_retries + 1,
+                    str(e),
+                )
+
+            if attempt < self.max_retries:
+                logger.warning(
+                    "Retrying endpoint '%s' (attempt %d/%d) after %.1f seconds",
+                    endpoint.name,
+                    attempt + 1,
+                    self.max_retries + 1,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
+        return None
+
+    async def stop(self) -> None:
+        """Stop the data collection."""
+        self._stop_event.set()

@@ -1,0 +1,10 @@
+.env
+.direnv
+.venv
+.vscode
+.mypy_cache
+.ruff_cache
+.pytest_cache
+__pycache__
+bin
+.ipynb_checkpoints

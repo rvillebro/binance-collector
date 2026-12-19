@@ -1,0 +1,9 @@
+{
+  "refresh_interval": 82800,
+  "streams": [
+    {
+      "name": "btcusdt_trades",
+      "stream": "btcusdt@aggTrade"
+    }
+  ]
+}

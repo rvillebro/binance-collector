@@ -1,0 +1,12 @@
+{
+  "refresh_interval": 82800,
+  "streams": [
+    {
+      "name": "btcusdt_trades",
+      "stream": "btcusdt@aggTrade",
+      "file_pattern": "{name}/{dt}.jsonl.gz",
+      "dt_format": "2006-01-02",
+      "dt_timezone": "UTC"
+    }
+  ]
+}

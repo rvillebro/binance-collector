@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "binance-collector"
+readme = "README.md"
+authors = [{name = "Rasmus Villebro", email = "rasmus-villebro@hotmail.com"}]
+maintainers = [{name = "Rasmus Villebro", email = "rasmus-villebro@hotmail.com"}]
+dynamic = ["version", "description"]
+requires-python = ">= 3.13"
+dependencies = [
+  "aiohttp",
+  "typer",
+  "pydantic",
+  "binance-core",
+  "sd-notify",
+]
+
+[tool.uv.sources]
+binance-core = { workspace = true }
+sd-notify = { workspace = true }
+
+[dependency-groups]
+dev = [
+  "pytest",
+  "pytest-asyncio",
+  "ruff",
+  "ty",
+]
+
+[project.scripts]
+binance-collector = "binance_collector.cli:app"
+
+[tool.hatch.version]
+path = "src/binance_collector/__init__.py"

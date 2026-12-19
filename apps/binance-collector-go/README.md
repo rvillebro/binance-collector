@@ -1,0 +1,79 @@
+# binance-collector-go
+
+A high-performance Go implementation of the Binance data collector. This service provides concurrent, low-latency data collection from Binance REST and WebSocket APIs, designed for maximum reliability and throughput.
+
+## Features
+
+- **High-Performance REST Polling**: Concurrent collection from multiple REST endpoints with configurable intervals.
+- **Robust WebSocket Streaming**: Real-time data collection with automatic reconnection and stream management.
+- **Optimized Storage**: Writes data to gzip-compressed JSONL files with automatic rotation.
+- **Systemd Integration**: Built-in support for systemd watchdog and status notifications.
+- **Graceful Shutdown**: Proper signal handling to ensure data integrity during shutdown.
+- **Resource Efficient**: Significantly lower CPU and memory footprint compared to the Python implementation.
+
+## Getting Started
+
+### Prerequisites
+
+- Go 1.22+
+- Nix (optional, for development environment)
+
+### Building
+
+```bash
+make build
+```
+
+The binary will be located at `./bin/binance-collector`.
+
+### Running
+
+#### REST Collection
+
+```bash
+./bin/binance-collector rest --config rest_config.json --out-dir ./data
+```
+
+#### Stream Collection
+
+```bash
+./bin/binance-collector stream --config stream_config.json --out-dir ./data
+```
+
+The `--out-dir` flag specifies where to write collected data (defaults to the current working directory).
+
+## Configuration
+
+The application uses JSON configuration files. Note: `dt_format` uses Go reference-time format (e.g. `2006-01-02`), not Python strftime format (`%Y-%m-%d`).
+
+### REST Config Example
+
+```json
+{
+  "endpoints": [
+    {
+      "name": "ticker",
+      "path": "api/v3/ticker/24hr?symbol=BTCUSDT",
+      "polling_interval": 60
+    }
+  ]
+}
+```
+
+### Stream Config Example
+
+```json
+{
+  "refresh_interval": 82800,
+  "streams": [
+    {
+      "name": "aggTrade",
+      "stream": "btcusdt@aggTrade"
+    }
+  ]
+}
+```
+
+## Development
+
+Run tests, formatting, and linting via the Makefile (`make test`, `make format`, `make lint`) — see the AGENTS.md in this directory.

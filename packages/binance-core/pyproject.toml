@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "binance-core"
+version = "0.1.0"
+description = "Core utilities for Binance trading"
+readme = "README.md"
+authors = [{name = "Rasmus Villebro", email = "rasmus-villebro@hotmail.com"}]
+requires-python = ">= 3.13"
+dependencies = [
+  "aiohttp",
+]
+
+[dependency-groups]
+dev = [
+  "pytest",
+  "pytest-asyncio",
+  "ruff",
+  "ty",
+]
+
+[tool.hatch.version]
+path = "src/binance_core/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/binance_core"]

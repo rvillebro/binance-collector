@@ -1,0 +1,39 @@
+# Binance Collector (Python)
+
+Async Python data collection service for Binance. Designed for long-running service stability.
+
+## Architecture
+
+**CLI entry point:** `binance-collector` command via `src/binance_collector/cli.py` (Typer).
+
+```
+binance-collector stream <config_path>
+binance-collector rest <config_path>
+```
+
+**Source layout:**
+
+| Module | Responsibility |
+|--------|---------------|
+| `cli.py` | Typer CLI; all commands registered here |
+| `config.py` | Pydantic config models (`StreamCollectorConfig`, `RestCollectorConfig`) |
+| `file_handlers.py` | `DatetimeFileHandler` — Gzip JSONL with `{name}/{dt}.jsonl.gz` rotation |
+| `collector/base.py` | `BaseDataCollector` — shared file handling, health monitoring |
+| `collector/stream.py` | `StreamCollector` — WebSocket real-time data |
+| `collector/rest.py` | `RestCollector` — periodic REST polling |
+
+## Key Patterns
+
+- **23-hour reconnection cycle**: Avoids Binance's 24-hour WebSocket limit (implemented in `binance-core`).
+- **Event time for rotation**: Streams use the `E` (event time) field; REST uses poll time.
+- **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + 60 s`. Use the `sd-notify` package for all systemd communication.
+- **Graceful shutdown**: Register signal handlers calling `collector.stop()`.
+- **File format**: Always JSONL + Gzip. Do not change the naming convention without a migration plan for existing data.
+
+## Constraints
+
+- Never use `time.sleep` or blocking I/O inside collector loops — use `asyncio.sleep`.
+- Use `async with` for resource management (sessions, collectors).
+- Add new dependencies to `pyproject.toml` and run `uv sync`.
+- Do not modify `collector/base.py` without verifying both `StreamCollector` and `RestCollector` still work correctly.
+- All new CLI commands go in `cli.py` using Typer.
