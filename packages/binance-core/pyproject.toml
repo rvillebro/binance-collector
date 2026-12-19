@@ -13,16 +13,5 @@ dependencies = [
   "aiohttp",
 ]
 
-[dependency-groups]
-dev = [
-  "pytest",
-  "pytest-asyncio",
-  "ruff",
-  "ty",
-]
-
-[tool.hatch.version]
-path = "src/binance_core/__init__.py"
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/binance_core"]

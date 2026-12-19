@@ -21,7 +21,7 @@ The Python components live in a single [uv workspace](https://docs.astral.sh/uv/
     ```
 2.  Install the Python dependencies:
     ```bash
-    uv sync --all-groups
+    uv sync --all-packages
     ```
 3.  Build the Go collector:
     ```bash

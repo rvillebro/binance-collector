@@ -20,6 +20,14 @@ members = [
     "sd-notify",
 ]
 
+[manifest.dependency-groups]
+dev = [
+    { name = "pytest", specifier = ">=9" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+    { name = "ty" },
+]
+
 [[package]]
 name = "aiohappyeyeballs"
 version = "2.7.1"
@@ -193,21 +201,15 @@ wheels = [
 
 [[package]]
 name = "binance-collector"
+version = "1.0.0"
 source = { editable = "apps/binance-collector-py" }
 dependencies = [
     { name = "aiohttp" },
     { name = "binance-core" },
     { name = "pydantic" },
+    { name = "rich" },
     { name = "sd-notify" },
     { name = "typer" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "ty" },
 ]
 
 [package.metadata]
@@ -215,16 +217,9 @@ requires-dist = [
     { name = "aiohttp" },
     { name = "binance-core", editable = "packages/binance-core" },
     { name = "pydantic" },
+    { name = "rich" },
     { name = "sd-notify", editable = "packages/sd-notify" },
     { name = "typer" },
-]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "ty" },
 ]
 
 [[package]]
@@ -235,24 +230,8 @@ dependencies = [
     { name = "aiohttp" },
 ]
 
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "ty" },
-]
-
 [package.metadata]
 requires-dist = [{ name = "aiohttp" }]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "ty" },
-]
 
 [[package]]
 name = "colorama"
@@ -789,24 +768,6 @@ wheels = [
 name = "sd-notify"
 version = "0.1.0"
 source = { editable = "packages/sd-notify" }
-
-[package.dev-dependencies]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "ty" },
-]
-
-[package.metadata]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
-    { name = "ty" },
-]
 
 [[package]]
 name = "shellingham"

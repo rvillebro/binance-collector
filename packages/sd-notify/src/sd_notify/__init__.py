@@ -1,7 +1,9 @@
 """Systemd sd_notify integration: protocol notifications and async watchdog."""
 
-__version__ = "0.1.0"
+import importlib.metadata
 
 from sd_notify.systemd import AsyncWatchdog, SystemdManager
 
 __all__ = ["AsyncWatchdog", "SystemdManager"]
+
+__version__ = importlib.metadata.version("sd-notify")
