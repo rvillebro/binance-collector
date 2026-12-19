@@ -202,7 +202,7 @@ wheels = [
 [[package]]
 name = "binance-collector"
 version = "1.0.0"
-source = { editable = "apps/binance-collector-py" }
+source = { editable = "apps/binance-collector" }
 dependencies = [
     { name = "aiohttp" },
     { name = "binance-core" },

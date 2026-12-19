@@ -1,0 +1,14 @@
+{
+  "endpoints": [
+    {
+      "name": "ticker",
+      "path": "api/v3/ticker/24hr?symbol=BTCUSDT",
+      "polling_interval": 10
+    },
+    {
+      "name": "klines",
+      "path": "api/v3/klines?symbol=BTCUSDT&interval=1h&limit=1000",
+      "polling_interval": 60
+    }
+  ]
+}

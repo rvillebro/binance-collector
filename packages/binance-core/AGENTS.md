@@ -1,6 +1,6 @@
 # binance-core
 
-Shared Python library providing low-level Binance WebSocket streaming. Used by the Python collector (`apps/binance-collector-py`); the Go collector has its own implementation — treat its public API as stable.
+Shared Python library providing low-level Binance WebSocket streaming. Used by the Python collector (`apps/binance-collector`); the Go collector has its own implementation — treat its public API as stable.
 
 ## Architecture
 

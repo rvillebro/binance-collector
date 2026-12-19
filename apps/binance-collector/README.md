@@ -18,16 +18,18 @@ The collector provides two primary entry points via the `binance-collector` comm
 ### WebSocket Stream Collection
 
 ```bash
-uv run binance-collector stream stream_config.json
+uv run binance-collector stream configs/stream_config.json
 ```
 
 ### REST API Polling
 
 ```bash
-uv run binance-collector rest rest_config.json
+uv run binance-collector rest configs/rest_config.json
 ```
 
 ## Configuration Format
+
+Example configs live in [`configs/`](./configs).
 
 ### Stream Config (`stream_config.json`)
 

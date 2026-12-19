@@ -11,8 +11,8 @@ The collected data feeds the [cryptic](https://github.com/rvillebro/cryptic) tra
 ```
 binance-collector/
 ├── apps/
-│   ├── binance-collector-go/   # Go data collection service
-│   └── binance-collector-py/   # Python data collection service
+│   ├── binance-collector/      # Python data collection service (uv workspace member)
+│   └── binance-collector-go/   # Go data collection service (own go.mod + Makefile; excluded from the workspace)
 ├── packages/
 │   ├── binance-core/           # Python Binance WebSocket utilities
 │   └── sd-notify/              # Python systemd sd_notify integration
@@ -20,7 +20,7 @@ binance-collector/
 └── pyproject.toml              # uv workspace root: shared dev deps + ruff/ty/pytest config
 ```
 
-Each app and package has its own AGENTS.md with component-specific instructions.
+`apps/` holds runnable apps in any language; `packages/` holds Python libraries. Every Python directory is a uv workspace member named after its distribution. Each app and package has its own AGENTS.md with component-specific instructions.
 
 ## Development Environment
 
