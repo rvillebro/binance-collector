@@ -1,3 +1,4 @@
+import asyncio
 import pathlib
 import shutil
 import tempfile
@@ -99,3 +100,63 @@ class TestStreamCollector:
         # Session stays open — cleanup happens in collect()'s finally block, not in stop()
         assert collector._session is not None
         assert not collector._session.closed
+
+
+class TestRestCollectorFailure:
+    async def test_failing_endpoint_raises_and_cancels_the_others(self, tmp_path: pathlib.Path) -> None:
+        endpoints = [
+            RestEndpointConfig(name="fast", path="fast", polling_interval=0.01),
+            RestEndpointConfig(name="slow", path="slow", polling_interval=3600),
+        ]
+        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path)
+        collector.file_handlers["fast"].write = MagicMock(side_effect=OSError("disk full"))
+
+        with (
+            patch.object(collector, "_poll_endpoint", AsyncMock(return_value={"ok": True})),
+            patch.object(collector, "_close_handlers", wraps=collector._close_handlers) as close_handlers,
+            pytest.raises(OSError, match="disk full"),
+        ):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        close_handlers.assert_called_once()
+
+    async def test_stop_ends_collect_without_error(self, tmp_path: pathlib.Path) -> None:
+        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=3600)]
+        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path)
+
+        with patch.object(collector, "_poll_endpoint", AsyncMock(return_value=None)):
+            collecting = asyncio.create_task(collector.collect())
+            await asyncio.sleep(0.05)
+            await collector.stop()
+            await asyncio.wait_for(collecting, timeout=5)
+
+
+class _FailingStreamer:
+    """Connects, then loses the connection for good on the first read."""
+
+    async def __aenter__(self) -> "_FailingStreamer":
+        return self
+
+    async def __aexit__(self, *_: object) -> None:
+        return None
+
+    def __aiter__(self) -> "_FailingStreamer":
+        return self
+
+    async def __anext__(self) -> dict[str, object]:
+        raise ConnectionError("websocket gone")
+
+    def stop(self) -> None:
+        return None
+
+
+class TestStreamCollectorFailure:
+    async def test_streamer_failure_is_raised(self, tmp_path: pathlib.Path) -> None:
+        streams = [StreamConfig(name="btc", stream="btcusdt@aggTrade")]
+        collector = StreamCollector(streams=streams, out_dir=tmp_path)
+
+        with (
+            patch.object(StreamCollector, "streamer", new=_FailingStreamer()),
+            pytest.raises(ConnectionError, match="websocket gone"),
+        ):
+            await collector.collect()

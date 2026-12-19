@@ -157,3 +157,10 @@ def test_collect_defaults_out_dir_to_cwd(run: AsyncMock, valid_rest_config: path
     assert result.exit_code == 0
     _collector, _profile, out_dir = _run_args(run)
     assert out_dir == pathlib.Path.cwd()
+
+
+@patch("binance_collector.cli.run", new_callable=AsyncMock, side_effect=RuntimeError("collector crashed"))
+def test_collector_failure_exits_with_code_1(run: AsyncMock, valid_rest_config: pathlib.Path) -> None:
+    result = runner.invoke(app, ["rest", str(valid_rest_config)])
+
+    assert result.exit_code == 1

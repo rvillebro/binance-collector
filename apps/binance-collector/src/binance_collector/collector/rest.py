@@ -91,23 +91,25 @@ class RestCollector(BaseCollector):
         return True
 
     async def collect(self) -> None:
-        """Collect data from REST endpoints and route to appropriate file handlers."""
+        """Collect data from REST endpoints and route to appropriate file handlers.
+
+        Returns once every endpoint has stopped. If any endpoint fails, the others are
+        cancelled and its exception is raised, so the service fails as a whole.
+        """
+        polling_tasks = [
+            asyncio.create_task(self._collect_endpoint(ep), name=f"poll-{ep.name}") for ep in self.endpoints
+        ]
         try:
-            polling_tasks = []
-
-            for ep in self.endpoints:
-                task = asyncio.create_task(
-                    self._collect_endpoint(ep),
-                    name=f"poll-{ep.name}",
-                )
-                polling_tasks.append(task)
-
-            await asyncio.gather(*polling_tasks, return_exceptions=True)
+            done, _ = await asyncio.wait(polling_tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    raise error
         except asyncio.CancelledError:
             logger.debug("RestCollector cancelled")
-        except Exception:
-            logger.exception("RestCollector error")
         finally:
+            for task in polling_tasks:
+                task.cancel()
+            await asyncio.gather(*polling_tasks, return_exceptions=True)
             if self._session is not None:
                 await self._session.close()
             self._close_handlers()

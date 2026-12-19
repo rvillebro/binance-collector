@@ -30,6 +30,7 @@ binance-collector rest <config_path>
 - **Event time for rotation**: Streams use the `E` (event time) field; REST uses poll time.
 - **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + 60 s`. Use the `sd-notify` package for all systemd communication.
 - **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`.
+- **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`.
 - **File format**: Always JSONL + Gzip. Do not change the naming convention without a migration plan for existing data.
 
 ## Constraints

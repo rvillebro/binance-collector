@@ -8,6 +8,7 @@ import typer
 from pydantic import BaseModel, ValidationError
 from rich.console import Console
 
+from binance_collector.collector.base import BaseCollector
 from binance_collector.collector.rest import RestCollector
 from binance_collector.collector.stream import StreamCollector
 from binance_collector.config import RestCollectorConfig, StreamCollectorConfig
@@ -74,7 +75,7 @@ def collect_rest(config_path: ConfigPath, out_dir: OutDir) -> None:
         noun="requests",
         rate_label="req/sec",
     )
-    asyncio.run(run(collector, profile, out_dir, console))
+    _run(collector, profile, out_dir, console)
 
 
 @app.command(name="stream")
@@ -106,7 +107,7 @@ def collect_stream(config_path: ConfigPath, out_dir: OutDir) -> None:
             f"⏱️ [bold]Websocket refresh interval:[/bold] {collector.refresh_interval / 3600:.1f} hours",
         ],
     )
-    asyncio.run(run(collector, profile, out_dir, console))
+    _run(collector, profile, out_dir, console)
 
 
 def _start_logging() -> Console | None:
@@ -125,6 +126,15 @@ def _load_config[ConfigT: BaseModel](model: type[ConfigT], config_path: pathlib.
         raise typer.Exit(code=1) from e
     except Exception as e:
         logger.error("Failed to load or parse config file: %s", e)
+        raise typer.Exit(code=1) from e
+
+
+def _run(collector: BaseCollector, profile: RunProfile, out_dir: pathlib.Path, console: Console | None) -> None:
+    """Run the collector; exit with code 1 if it failed, so systemd's Restart= can act."""
+    try:
+        asyncio.run(run(collector, profile, out_dir, console))
+    except Exception as e:
+        logger.critical("Collection failed, exiting: %r", e)
         raise typer.Exit(code=1) from e
 
 

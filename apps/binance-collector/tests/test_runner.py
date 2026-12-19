@@ -29,10 +29,18 @@ PROFILE = RunProfile(
 class FakeCollector(BaseCollector):
     """Writes nothing; processes *items* then either returns or waits to be stopped."""
 
-    def __init__(self, out_dir: pathlib.Path, *, items: int = 3, until_stopped: bool = False) -> None:
+    def __init__(
+        self,
+        out_dir: pathlib.Path,
+        *,
+        items: int = 3,
+        until_stopped: bool = False,
+        fail_with: Exception | None = None,
+    ) -> None:
         super().__init__(out_dir=out_dir)
         self._items = items
         self._until_stopped = until_stopped
+        self._fail_with = fail_with
         self.collect_started = asyncio.Event()
         self.stop_calls = 0
 
@@ -44,6 +52,8 @@ class FakeCollector(BaseCollector):
         self.items_processed = self._items
         if self._until_stopped:
             await self._stop_event.wait()
+        if self._fail_with is not None:
+            raise self._fail_with
 
     async def stop(self) -> None:
         self.stop_calls += 1
@@ -145,6 +155,18 @@ async def test_without_console_the_summary_is_logged(tmp_path: pathlib.Path, cap
     assert "Collecting 2 things: a, b" in caplog.messages
     assert f"Output directory: {tmp_path}" in caplog.messages
     assert "Collection complete: 7 widgets, 0.0 B written" in caplog.messages
+
+
+async def test_a_failed_collector_fails_the_run(tmp_path: pathlib.Path, notify_socket: socket.socket) -> None:
+    console = _recording_console()
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await run(FakeCollector(tmp_path, fail_with=RuntimeError("boom")), PROFILE, tmp_path, console=console)
+
+    assert isinstance(console.file, io.StringIO)
+    assert "Collection Complete" not in console.file.getvalue()
+    assert not asyncio.all_tasks() - {asyncio.current_task()}, "watchdog left running"
+    assert asyncio.get_running_loop().remove_signal_handler(signal.SIGTERM) is False
 
 
 @pytest.mark.parametrize(

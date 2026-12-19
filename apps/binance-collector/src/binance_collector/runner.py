@@ -78,6 +78,9 @@ async def run(
     Pass a :class:`Console` when attached to a terminal for a banner, a live
     status spinner and an end summary; pass ``None`` under systemd, where status
     goes to systemd and the summary to the log.
+
+    If ``collector.collect()`` raises, the watchdog is still stopped and the
+    exception propagates to the caller.
     """
     systemd = SystemdManager()
     watchdog = AsyncWatchdog(systemd, collector.health_check)
@@ -99,6 +102,8 @@ async def run(
                     await asyncio.wait([collection_task], timeout=1)
         finally:
             await watchdog.stop()
+
+    collection_task.result()  # re-raise a collector failure; a failed run gets no summary
 
     if console:
         console.print(_end_summary(profile, collector, time.monotonic() - start))

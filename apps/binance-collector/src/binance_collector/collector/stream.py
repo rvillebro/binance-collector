@@ -82,7 +82,10 @@ class StreamCollector(BaseCollector):
         return True
 
     async def collect(self) -> None:
-        """Collect data from the multi-stream and route to appropriate file handlers."""
+        """Collect data from the multi-stream and route to appropriate file handlers.
+
+        A bad message is logged and skipped; any other failure is logged and raised.
+        """
         try:
             async with self.streamer:
                 async for msg in self.streamer:
@@ -140,6 +143,7 @@ class StreamCollector(BaseCollector):
             logger.debug("StreamCollector cancelled")
         except Exception:
             logger.exception("StreamCollector error")
+            raise
         finally:
             # Close aiohttp session and all file handlers
             if self._session:
