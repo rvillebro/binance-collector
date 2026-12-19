@@ -11,22 +11,29 @@ The collected data feeds the [cryptic](https://github.com/rvillebro/cryptic) tra
 ```
 binance-collector/
 ├── apps/
-│   ├── binance-collector-go/   # Go data collection service
-│   └── binance-collector-py/   # Python data collection service
+│   ├── binance-collector/      # Python data collection service (uv workspace member)
+│   └── binance-collector-go/   # Go data collection service (own go.mod + Makefile; excluded from the workspace)
 ├── packages/
 │   ├── binance-core/           # Python Binance WebSocket utilities
 │   └── sd-notify/              # Python systemd sd_notify integration
 ├── flake.nix                   # Nix dev environment (use `nix develop` or direnv)
-└── pyproject.toml              # uv workspace root + shared ruff/ty/pytest config
+└── pyproject.toml              # uv workspace root: shared dev deps + ruff/ty/pytest config
 ```
 
-Each app and package has its own AGENTS.md with component-specific instructions.
+`apps/` holds runnable apps in any language; `packages/` holds Python libraries. Every Python directory is a uv workspace member named after its distribution. Each app and package has its own AGENTS.md with component-specific instructions.
 
 ## Development Environment
 
 Assume the Nix dev environment is active (`nix develop` or direnv).
 
-The Python components form a single **uv workspace**: one `uv.lock`, one shared `.venv`, all members resolved together. After changing dependencies, run `uv sync --all-groups` from the root.
+The Python components form a single **uv workspace**: one `uv.lock`, one shared `.venv`, all members resolved together. After changing dependencies, run `uv sync --all-packages` from the root.
+
+Workspace conventions:
+
+- **Dev tooling lives only at the root.** The root `pyproject.toml` owns the `dev` dependency group (pytest, pytest-asyncio, ruff, ty) and all ruff/ty/pytest config. A member's `pyproject.toml` holds only package metadata and its *runtime* dependencies; do not add `[dependency-groups]` or `[tool.*]` lint/test config to members.
+- **Declare every import.** A member lists each third-party package it imports in its own `dependencies`, even if another dependency pulls it in transitively. Workspace siblings are declared too, with `{ workspace = true }` under `[tool.uv.sources]`.
+- **Versions are static and independent.** Each member sets `version = "x.y.z"` in its `pyproject.toml`; that is the only place the number is written. `__version__` reads it back via `importlib.metadata.version(...)`.
+- **Tests:** pytest runs in `importlib` import mode, so test directories have no `__init__.py` and test modules may share basenames across members. `asyncio_mode = "auto"`: async tests need no `@pytest.mark.asyncio` marker.
 
 All Python tooling runs identically from the root (covers every member) or from inside a member's directory (covers just that member):
 

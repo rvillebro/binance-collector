@@ -35,7 +35,7 @@ nix develop --command make clean    # Remove bin/
 - **Concurrency**: Use mutexes or channels for all shared state. Avoid allocations in the hot message-processing path.
 - **Error handling**: Wrap errors with context using `fmt.Errorf("...: %w", err)`. Call `notifier.NotifyError` on critical failures.
 - **File format**: Always Gzip-compressed JSONL — do not change without a migration plan.
-- **dt_format**: Uses Go reference-time format (e.g. `2006-01-02`) not Python strftime (`%Y-%m-%d`). This is the only intentional config incompatibility with `binance-collector-py`.
+- **dt_format**: Uses Go reference-time format (e.g. `2006-01-02`) not Python strftime (`%Y-%m-%d`). This is the only intentional config incompatibility with the Python collector (`apps/binance-collector`).
 - **out_dir**: Not in the JSON config — passed as `--out-dir` CLI flag (defaults to current working directory).
 
 ## Constraints

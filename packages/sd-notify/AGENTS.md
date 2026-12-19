@@ -14,4 +14,4 @@ Provides systemd notification signals:
 ## Constraints
 
 - **No external dependencies.** Keep this package pure Python.
-- **Stable API**: Both collector apps depend on this. Public interface changes require updating all consumers.
+- **Stable API**: The Python collector (`apps/binance-collector`) depends on this; the Go collector has its own notifier. Public interface changes require updating all consumers.

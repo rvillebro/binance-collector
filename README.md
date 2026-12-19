@@ -6,8 +6,8 @@ Split out of the [cryptic](https://github.com/rvillebro/cryptic) monorepo, with 
 
 ## Repository Structure
 
+-   `apps/binance-collector/`: Python (`asyncio`/`aiohttp`) collector.
 -   `apps/binance-collector-go/`: Go collector for high-performance, concurrent data collection.
--   `apps/binance-collector-py/`: Python (`asyncio`/`aiohttp`) collector.
 -   `packages/binance-core/`: Python Binance WebSocket streamer with 23-hour seamless reconnection.
 -   `packages/sd-notify/`: Python systemd sd_notify integration.
 
@@ -21,7 +21,7 @@ The Python components live in a single [uv workspace](https://docs.astral.sh/uv/
     ```
 2.  Install the Python dependencies:
     ```bash
-    uv sync --all-groups
+    uv sync --all-packages
     ```
 3.  Build the Go collector:
     ```bash
@@ -32,8 +32,8 @@ The Python components live in a single [uv workspace](https://docs.astral.sh/uv/
 
 ```bash
 # Python: WebSocket stream collection / REST polling
-uv run binance-collector stream stream_config.json
-uv run binance-collector rest rest_config.json
+uv run binance-collector stream apps/binance-collector/configs/stream_config.json
+uv run binance-collector rest apps/binance-collector/configs/rest_config.json
 
 # Go
 ./apps/binance-collector-go/bin/binance-collector --help

@@ -6,7 +6,6 @@ from binance_core.websocket import BinanceWebsocketStreamer
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
 async def test_live_connection_receives_messages() -> None:
     """Connect to Binance with a real stream and verify messages are received."""
     streams = ["btcusdt@aggTrade"]
@@ -28,7 +27,6 @@ async def test_live_connection_receives_messages() -> None:
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
 async def test_live_multiple_streams() -> None:
     """Subscribe to multiple streams and verify messages from each."""
     streams = ["btcusdt@depth@100ms", "ethusdt@depth@100ms"]
@@ -54,7 +52,6 @@ async def test_live_multiple_streams() -> None:
 
 
 @pytest.mark.live
-@pytest.mark.asyncio
 async def test_live_graceful_stop() -> None:
     """Start streaming, call stop(), and verify clean shutdown."""
     streams = ["btcusdt@aggTrade"]

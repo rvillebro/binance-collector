@@ -1,11 +1,24 @@
-[tool.pytest.ini_options]
+[dependency-groups]
+# Shared dev tooling for every workspace member. Members declare only their
+# runtime dependencies; uv installs this group by default on `uv sync`.
+dev = [
+    "pytest>=9",
+    "pytest-asyncio",
+    "ruff",
+    "ty",
+]
+
+[tool.pytest]
 # Workspace-wide pytest config: live tests are deselected by default and the
-# `live` marker is registered here for every member.
-addopts = "-m 'not live'"
+# `live` marker is registered here for every member. importlib import mode lets
+# test modules share basenames across members without `__init__.py` files.
+addopts = ["-m", "not live", "--import-mode=importlib"]
 testpaths = ["apps/*/tests", "packages/*/tests"]
 markers = [
     "live: tests that hit real Binance API (run with: pytest -m live)",
 ]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 
 [tool.uv.workspace]
 members = ["apps/*", "packages/*"]

@@ -4,7 +4,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
-import pytest
 from binance_core.websocket import BinanceWebsocketStreamer
 
 
@@ -35,7 +34,6 @@ class TestBinanceWebsocketStreamerUnit:
         assert "btcusdt@aggTrade" in times
         assert times["btcusdt@aggTrade"] is None
 
-    @pytest.mark.asyncio
     async def test_websocket_url_generation(self, mock_session: MagicMock) -> None:
         """Test that the combined stream URL is correctly constructed."""
         streams = ["btcusdt@aggTrade", "ethusdt@aggTrade"]
@@ -56,7 +54,6 @@ class TestBinanceWebsocketStreamerUnit:
             expected_url = f"{streamer.ws_base_url}/stream?streams=btcusdt@aggTrade/ethusdt@aggTrade"
             mock_session.ws_connect.assert_called_once_with(expected_url)
 
-    @pytest.mark.asyncio
     async def test_ws_handler_restarts_on_connection_close(
         self, mock_session: MagicMock, mock_ws_response: AsyncMock
     ) -> None:
@@ -81,7 +78,6 @@ class TestBinanceWebsocketStreamerUnit:
             streamer.stop()
             await asyncio.wait_for(start_task, timeout=2.0)
 
-    @pytest.mark.asyncio
     async def test_ws_handler_restarts_on_exception(self, mock_session: MagicMock, mock_ws_response: AsyncMock) -> None:
         """Mock ws.__aiter__ raising an exception."""
         streams = ["btcusdt@aggTrade"]
@@ -99,7 +95,6 @@ class TestBinanceWebsocketStreamerUnit:
             streamer.stop()
             await asyncio.wait_for(start_task, timeout=2.0)
 
-    @pytest.mark.asyncio
     async def test_no_message_loss_during_restart(
         self,
         mock_session: MagicMock,
@@ -135,7 +130,6 @@ class TestBinanceWebsocketStreamerUnit:
             streamer.stop()
             await asyncio.wait_for(start_task, timeout=2.0)
 
-    @pytest.mark.asyncio
     async def test_successful_reconnection_on_duplicate(
         self,
         mock_session: MagicMock,
@@ -189,7 +183,6 @@ class TestBinanceWebsocketStreamerUnit:
             # but here we only patched it in test_reconnection_timeout_cancels_new_task
             await asyncio.wait_for(start_task, timeout=2.0)
 
-    @pytest.mark.asyncio
     async def test_reconnection_timeout_cancels_new_task(
         self, mock_session: MagicMock, mock_ws_response: AsyncMock
     ) -> None:
@@ -206,7 +199,6 @@ class TestBinanceWebsocketStreamerUnit:
             streamer.stop()
             await start_task
 
-    @pytest.mark.asyncio
     async def test_message_processor_restarts_on_failure(
         self, mock_session: MagicMock, mock_ws_response: AsyncMock
     ) -> None:
@@ -234,7 +226,6 @@ class TestBinanceWebsocketStreamerUnit:
                 streamer.stop()
                 await asyncio.wait_for(start_task, timeout=2.0)
 
-    @pytest.mark.asyncio
     async def test_duplicate_message_filtered(
         self,
         mock_session: MagicMock,

@@ -18,7 +18,6 @@ class TestRestCollector:
         yield tmp
         shutil.rmtree(tmp)
 
-    @pytest.mark.asyncio
     async def test_rest_collector_initialization(self, temp_dir: str) -> None:
         endpoints = [RestEndpointConfig(name="ticker", path="ticker/price", polling_interval=1)]
         collector = RestCollector(endpoints=endpoints, out_dir=pathlib.Path(temp_dir), base_url="https://test.api.com")
@@ -28,7 +27,6 @@ class TestRestCollector:
         assert collector.base_url == "https://test.api.com"
         assert "ticker/price" in collector.file_handlers
 
-    @pytest.mark.asyncio
     async def test_poll_endpoint_url(self, temp_dir: str) -> None:
         endpoints = [RestEndpointConfig(name="ticker", path="ticker/price", polling_interval=1)]
         collector = RestCollector(endpoints=endpoints, out_dir=pathlib.Path(temp_dir), base_url="https://test.api.com")
@@ -46,7 +44,6 @@ class TestRestCollector:
             await collector._poll_endpoint(collector.endpoints[0])
             mock_session.get.assert_called_once_with("https://test.api.com/ticker/price")
 
-    @pytest.mark.asyncio
     async def test_poll_endpoint_success(self, temp_dir: str) -> None:
         endpoints = [RestEndpointConfig(name="ticker", path="ticker/price", polling_interval=1)]
         collector = RestCollector(endpoints=endpoints, out_dir=pathlib.Path(temp_dir))
@@ -73,7 +70,6 @@ class TestStreamCollector:
         yield tmp
         shutil.rmtree(tmp)
 
-    @pytest.mark.asyncio
     async def test_stream_collector_initialization(self, temp_dir: str) -> None:
         streams = [StreamConfig(name="btc", stream="btcusdt@aggTrade")]
         collector = StreamCollector(
@@ -88,7 +84,6 @@ class TestStreamCollector:
         assert collector.base_url == "wss://test.stream.com"
         assert "btcusdt@aggTrade" in collector.file_handlers
 
-    @pytest.mark.asyncio
     async def test_stream_collector_stop(self, temp_dir: str) -> None:
         streams = [StreamConfig(name="btc", stream="btcusdt@aggTrade")]
         collector = StreamCollector(streams=streams, refresh_interval=3600, out_dir=temp_dir)

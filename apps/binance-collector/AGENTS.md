@@ -18,7 +18,7 @@ binance-collector rest <config_path>
 | `cli.py` | Typer CLI; all commands registered here |
 | `config.py` | Pydantic config models (`StreamCollectorConfig`, `RestCollectorConfig`) |
 | `file_handlers.py` | `DatetimeFileHandler` — Gzip JSONL with `{name}/{dt}.jsonl.gz` rotation |
-| `collector/base.py` | `BaseDataCollector` — shared file handling, health monitoring |
+| `collector/base.py` | `BaseCollector` — shared file handling, health monitoring |
 | `collector/stream.py` | `StreamCollector` — WebSocket real-time data |
 | `collector/rest.py` | `RestCollector` — periodic REST polling |
 
@@ -34,6 +34,6 @@ binance-collector rest <config_path>
 
 - Never use `time.sleep` or blocking I/O inside collector loops — use `asyncio.sleep`.
 - Use `async with` for resource management (sessions, collectors).
-- Add new dependencies to `pyproject.toml` and run `uv sync`.
+- Add new runtime dependencies to this package's `pyproject.toml` and run `uv sync --all-packages` from the root. Dev tools belong in the root `dev` group, not here.
 - Do not modify `collector/base.py` without verifying both `StreamCollector` and `RestCollector` still work correctly.
 - All new CLI commands go in `cli.py` using Typer.

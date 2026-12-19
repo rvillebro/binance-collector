@@ -50,21 +50,18 @@ class TestAsyncWatchdog:
     def health_check(self) -> Callable[[], bool]:
         return lambda: True
 
-    @pytest.mark.asyncio
     async def test_start_no_env(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
         watchdog = AsyncWatchdog(notifier, health_check)
         with patch("os.getenv", return_value=None):
             await watchdog.start()
         assert watchdog._task is None
 
-    @pytest.mark.asyncio
     async def test_start_invalid_env(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
         watchdog = AsyncWatchdog(notifier, health_check)
         with patch("os.getenv", return_value="not_a_number"):
             await watchdog.start()
         assert watchdog._task is None
 
-    @pytest.mark.asyncio
     async def test_start_creates_task(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
         watchdog = AsyncWatchdog(notifier, health_check)
         with (
@@ -76,7 +73,6 @@ class TestAsyncWatchdog:
             assert not watchdog._task.done()
             watchdog._task.cancel()
 
-    @pytest.mark.asyncio
     async def test_stop_cancels_task(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
         watchdog = AsyncWatchdog(notifier, health_check)
         with (
@@ -90,14 +86,12 @@ class TestAsyncWatchdog:
             assert watchdog._task is None
             assert watchdog._stop_event.is_set()
 
-    @pytest.mark.asyncio
     async def test_stop_idempotent(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
         watchdog = AsyncWatchdog(notifier, health_check)
         await watchdog.stop()
         await watchdog.stop()
         assert watchdog._stop_event.is_set()
 
-    @pytest.mark.asyncio
     async def test_start_sends_ready(self, health_check: Callable[[], bool]) -> None:
         mock_sock = MagicMock()
         notifier = SystemdManager(sock=mock_sock, addr="/run/systemd/notify")

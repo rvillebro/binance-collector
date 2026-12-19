@@ -17,7 +17,6 @@ logger = logging.getLogger(__name__)
 class TestLiveRestCollector:
     """Live integration tests for REST data collection pipeline."""
 
-    @pytest.mark.asyncio
     async def test_live_rest_ticker_collection(self, temp_output_dir: Path) -> None:
         """Test complete flow against real Binance REST API."""
         endpoints = [
@@ -63,7 +62,6 @@ class TestLiveRestCollector:
 class TestLiveStreamCollector:
     """Live integration tests for WebSocket stream collection pipeline."""
 
-    @pytest.mark.asyncio
     async def test_live_stream_aggtrade_collection(self, temp_output_dir: Path) -> None:
         """Test complete flow against real Binance WebSocket API."""
         streams = [StreamConfig(name="btc", stream="btcusdt@aggTrade")]
