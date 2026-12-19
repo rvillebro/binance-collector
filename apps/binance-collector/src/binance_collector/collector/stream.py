@@ -36,7 +36,6 @@ class StreamCollector(BaseCollector):
         self.streams = streams
         self.base_url = base_url
         self.refresh_interval = refresh_interval
-        self.processed_messages = 0
         self._stale_timeouts: dict[str, float] = {}
 
         self._streamer: BinanceWebsocketStreamer | None = None
@@ -83,7 +82,10 @@ class StreamCollector(BaseCollector):
         return True
 
     async def collect(self) -> None:
-        """Collect data from the multi-stream and route to appropriate file handlers."""
+        """Collect data from the multi-stream and route to appropriate file handlers.
+
+        A bad message is logged and skipped; any other failure is logged and raised.
+        """
         try:
             async with self.streamer:
                 async for msg in self.streamer:
@@ -131,7 +133,7 @@ class StreamCollector(BaseCollector):
                         # Save raw payload as JSONL (maintaining compatibility)
                         json_line = json.dumps(raw_payload) + "\n"
                         file_handler.write(event_time, json_line.encode("utf-8"))
-                        self.processed_messages += 1
+                        self.items_processed += 1
 
                     except Exception:
                         logger.exception("StreamCollector message processing error")
@@ -141,6 +143,7 @@ class StreamCollector(BaseCollector):
             logger.debug("StreamCollector cancelled")
         except Exception:
             logger.exception("StreamCollector error")
+            raise
         finally:
             # Close aiohttp session and all file handlers
             if self._session:

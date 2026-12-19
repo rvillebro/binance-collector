@@ -3,6 +3,7 @@ import json
 import logging
 import pathlib
 import time
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -10,11 +11,19 @@ import aiohttp
 
 from binance_collector.collector.base import BaseCollector
 from binance_collector.config import RestCollectorConfig, RestEndpointConfig
-from binance_collector.helpers import wait_with_timeout
 
 __all__ = ["RestCollector", "RestEndpointConfig"]
 
 logger = logging.getLogger(__name__)
+
+
+async def wait_with_timeout(fut: Awaitable[Any], timeout: float) -> bool:
+    """Wait for *fut*; return True if it completed within *timeout* seconds, False if it timed out."""
+    try:
+        await asyncio.wait_for(fut, timeout=timeout)
+    except TimeoutError:
+        return False
+    return True
 
 
 class RestCollector(BaseCollector):
@@ -41,7 +50,6 @@ class RestCollector(BaseCollector):
         self.base_url = base_url
         self.max_retries = max_retries
         self.exponential_base = exponential_base
-        self.processed_requests = 0
 
         self._max_poll_duration = sum(self.exponential_base**i for i in range(self.max_retries))
         self._last_poll_times: dict[str, float] = {}
@@ -83,23 +91,25 @@ class RestCollector(BaseCollector):
         return True
 
     async def collect(self) -> None:
-        """Collect data from REST endpoints and route to appropriate file handlers."""
+        """Collect data from REST endpoints and route to appropriate file handlers.
+
+        Returns once every endpoint has stopped. If any endpoint fails, the others are
+        cancelled and its exception is raised, so the service fails as a whole.
+        """
+        polling_tasks = [
+            asyncio.create_task(self._collect_endpoint(ep), name=f"poll-{ep.name}") for ep in self.endpoints
+        ]
         try:
-            polling_tasks = []
-
-            for ep in self.endpoints:
-                task = asyncio.create_task(
-                    self._collect_endpoint(ep),
-                    name=f"poll-{ep.name}",
-                )
-                polling_tasks.append(task)
-
-            await asyncio.gather(*polling_tasks, return_exceptions=True)
+            done, _ = await asyncio.wait(polling_tasks, return_when=asyncio.FIRST_EXCEPTION)
+            for task in done:
+                if not task.cancelled() and (error := task.exception()) is not None:
+                    raise error
         except asyncio.CancelledError:
             logger.debug("RestCollector cancelled")
-        except Exception:
-            logger.exception("RestCollector error")
         finally:
+            for task in polling_tasks:
+                task.cancel()
+            await asyncio.gather(*polling_tasks, return_exceptions=True)
             if self._session is not None:
                 await self._session.close()
             self._close_handlers()
@@ -122,7 +132,7 @@ class RestCollector(BaseCollector):
                     response_time = datetime.now(UTC)
                     json_line = json.dumps(response_data) + "\n"
                     file_handler.write(response_time, json_line.encode("utf-8"))
-                    self.processed_requests += 1
+                    self.items_processed += 1
 
                 wait_time = endpoint.polling_interval - (time.monotonic() - iter_start)
                 if await wait_with_timeout(self._stop_event.wait(), max(0, wait_time)):

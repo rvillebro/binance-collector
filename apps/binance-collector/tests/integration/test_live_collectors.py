@@ -33,7 +33,7 @@ class TestLiveRestCollector:
 
             # Wait for at least 3 data points (with timeout)
             for _ in range(100):  # 10 seconds max
-                if collector.processed_requests >= 3:
+                if collector.items_processed >= 3:
                     break
                 await asyncio.sleep(0.1)
 
@@ -76,7 +76,7 @@ class TestLiveStreamCollector:
 
             # Wait for at least 3 messages (with timeout)
             for _ in range(100):  # 10 seconds max
-                if collector.processed_messages >= 3:
+                if collector.items_processed >= 3:
                     break
                 await asyncio.sleep(0.1)
 
