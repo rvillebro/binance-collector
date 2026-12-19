@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -17,6 +19,12 @@ import (
 const (
 	DefaultBaseURL         = "wss://data-stream.binance.vision"
 	DefaultRefreshInterval = 23 * time.Hour
+	// DefaultReadTimeout is how long a connection may go without any frame
+	// (data or ping) before it is treated as dead. Binance pings every 20 s on
+	// spot and every 3 min on futures; this covers both with margin.
+	DefaultReadTimeout = 5 * time.Minute
+
+	pongWriteTimeout = 10 * time.Second
 )
 
 // Message represents a message from the Binance WebSocket stream.
@@ -31,6 +39,7 @@ type Streamer struct {
 	baseURL          string
 	refreshInterval  time.Duration
 	handshakeTimeout time.Duration
+	readTimeout      time.Duration
 
 	msgChan  chan Message
 	stopCh   chan struct{}
@@ -45,8 +54,10 @@ type Streamer struct {
 	lastDroppedLog   atomic.Int64
 }
 
-// NewStreamer creates a new Streamer.
-func NewStreamer(streams []string, baseURL string, refreshInterval time.Duration, handshakeTimeout time.Duration) *Streamer {
+// NewStreamer creates a new Streamer. Zero durations select the defaults.
+// readTimeout bounds how long a connection may stay silent (no data and no
+// pings) before it is closed and redialled.
+func NewStreamer(streams []string, baseURL string, refreshInterval, handshakeTimeout, readTimeout time.Duration) *Streamer {
 	if baseURL == "" {
 		baseURL = DefaultBaseURL
 	}
@@ -56,12 +67,16 @@ func NewStreamer(streams []string, baseURL string, refreshInterval time.Duration
 	if handshakeTimeout == 0 {
 		handshakeTimeout = 45 * time.Second
 	}
+	if readTimeout == 0 {
+		readTimeout = DefaultReadTimeout
+	}
 
 	return &Streamer{
 		streams:          streams,
 		baseURL:          baseURL,
 		refreshInterval:  refreshInterval,
 		handshakeTimeout: handshakeTimeout,
+		readTimeout:      readTimeout,
 		msgChan:          make(chan Message, 1000),
 		stopCh:           make(chan struct{}),
 		lastStreamData:   make(map[string]json.RawMessage, len(streams)),
@@ -168,47 +183,80 @@ func (s *Streamer) handleConnection(ctx context.Context) error {
 		}
 		// Reset backoff on successful connection
 		backoff = 1 * time.Second
-		defer func() {
-			_ = conn.Close()
-		}()
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				_, message, err := conn.ReadMessage()
-				if err != nil {
-					return
-				}
-
-				var msg Message
-				if err := json.Unmarshal(message, &msg); err != nil {
-					log.Printf("Failed to unmarshal WS message: %v", err)
-					continue
-				}
-
-				s.processMessage(msg)
-			}
-		}()
-
+		err = s.serveConn(ctx, conn)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		log.Printf("WebSocket connection closed for %s (%v), retrying in %v", u.String(), err, backoff)
 		select {
 		case <-ctx.Done():
-			_ = conn.Close()
 			return ctx.Err()
-		case <-done:
-			log.Printf("WebSocket connection closed for %s, retrying in %v", u.String(), backoff)
-			_ = conn.Close()
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(backoff):
-				backoff *= 2
-				if backoff > maxBackoff {
-					backoff = maxBackoff
-				}
-				continue
+		case <-time.After(backoff):
+			backoff *= 2
+			if backoff > maxBackoff {
+				backoff = maxBackoff
 			}
 		}
+	}
+}
+
+// serveConn reads messages from conn until the connection fails, goes silent
+// for longer than readTimeout, or ctx is cancelled. It closes conn and returns
+// only after its reader goroutine has exited, so no message from this
+// connection can reach msgChan once it has returned.
+func (s *Streamer) serveConn(ctx context.Context, conn *websocket.Conn) error {
+	defer func() { _ = conn.Close() }()
+
+	extendDeadline := func() error {
+		return conn.SetReadDeadline(time.Now().Add(s.readTimeout))
+	}
+
+	// Pings count as liveness, so a quiet stream on a healthy connection is
+	// not mistaken for a dead one. Mirrors gorilla's default handler otherwise.
+	conn.SetPingHandler(func(appData string) error {
+		_ = extendDeadline()
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(pongWriteTimeout))
+		if err == websocket.ErrCloseSent {
+			return nil
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return nil
+		}
+		return err
+	})
+
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			if err := extendDeadline(); err != nil {
+				readErr <- err
+				return
+			}
+			_, message, err := conn.ReadMessage()
+			if err != nil {
+				readErr <- err
+				return
+			}
+
+			var msg Message
+			if err := json.Unmarshal(message, &msg); err != nil {
+				log.Printf("Failed to unmarshal WS message: %v", err)
+				continue
+			}
+
+			s.processMessage(msg)
+		}
+	}()
+
+	select {
+	case err := <-readErr:
+		return err
+	case <-ctx.Done():
+		_ = conn.Close() // unblocks ReadMessage
+		<-readErr
+		return ctx.Err()
 	}
 }
 
@@ -275,7 +323,7 @@ func (s *Streamer) seamlessReconnect(ctx context.Context, oldCancel context.Canc
 	newWg.Add(1)
 	go func() {
 		defer newWg.Done()
-		if err := s.handleConnectionWithDuplicateCheck(newCtx); err != nil {
+		if err := s.handleConnection(newCtx); err != nil {
 			// Only log if the error is NOT a context cancellation and the main context is not done
 			if err != context.Canceled && ctx.Err() == nil {
 				log.Printf("New WebSocket connection error during reconnect: %v", err)
@@ -293,7 +341,9 @@ func (s *Streamer) seamlessReconnect(ctx context.Context, oldCancel context.Canc
 	case <-duplicateChan:
 		log.Println("All streams duplicated, switching to new connection")
 	case <-ctx.Done():
+		// Wait for the new connection too: Run closes msgChan once we return.
 		newCancel()
+		newWg.Wait()
 		return nil, nil, nil, ctx.Err()
 	}
 
@@ -302,10 +352,6 @@ func (s *Streamer) seamlessReconnect(ctx context.Context, oldCancel context.Canc
 	oldWg.Wait()
 
 	return newCtx, newCancel, newWg, nil
-}
-
-func (s *Streamer) handleConnectionWithDuplicateCheck(ctx context.Context) error {
-	return s.handleConnection(ctx)
 }
 
 // Stop stops the streamer.

@@ -23,8 +23,9 @@ type StreamCollector struct {
 	streamer      *websocket.Streamer
 	staleTimeouts map[string]float64
 
-	mu    sync.Mutex
-	stats Stats
+	mu        sync.Mutex
+	stats     Stats
+	lastWrite map[string]time.Time // keyed by stream; time of last successful write
 }
 
 // NewStreamCollector creates a new StreamCollector.
@@ -51,7 +52,8 @@ func NewStreamCollector(cfg *config.StreamCollectorConfig, outDir string) (*Stre
 
 	handshakeTimeout := time.Duration(cfg.Timeout * float64(time.Second))
 	refreshInterval := time.Duration(cfg.RefreshInterval * float64(time.Second))
-	streamer := websocket.NewStreamer(streams, cfg.BaseURL, refreshInterval, handshakeTimeout)
+	readTimeout := time.Duration(cfg.ReadTimeout * float64(time.Second))
+	streamer := websocket.NewStreamer(streams, cfg.BaseURL, refreshInterval, handshakeTimeout, readTimeout)
 
 	return &StreamCollector{
 		cfg:           cfg,
@@ -60,6 +62,7 @@ func NewStreamCollector(cfg *config.StreamCollectorConfig, outDir string) (*Stre
 		streamer:      streamer,
 		staleTimeouts: staleTimeouts,
 		stats:         Stats{StartTime: time.Now()},
+		lastWrite:     make(map[string]time.Time, len(cfg.Streams)),
 	}, nil
 }
 
@@ -88,52 +91,50 @@ func (c *StreamCollector) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		c.processMessages(ctx)
+		c.processMessages(c.streamer.Messages())
 	}()
 
 	wg.Wait()
 	return nil
 }
 
-func (c *StreamCollector) processMessages(ctx context.Context) {
+// processMessages writes messages until msgs is closed. It deliberately does
+// not watch the context: the streamer closes the channel once its connections
+// have stopped, so reading to the end writes out everything still buffered at
+// shutdown.
+func (c *StreamCollector) processMessages(msgs <-chan websocket.Message) {
 	type eventTime struct {
 		E json.Number `json:"E"`
 	}
 
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case msg, ok := <-c.streamer.Messages():
-			if !ok {
-				return
-			}
-			handler, exists := c.handlers[msg.Stream]
-			if !exists {
-				log.Printf("No handler for stream %s", msg.Stream)
-				continue
-			}
-
-			var evt eventTime
-			_ = json.Unmarshal(msg.Data, &evt)
-
-			eventTimeMs, _ := evt.E.Int64()
-			if eventTimeMs == 0 {
-				eventTimeMs = time.Now().UnixMilli()
-			}
-			ts := time.UnixMilli(eventTimeMs).UTC()
-
-			data := append([]byte(nil), msg.Data...)
-			data = append(data, '\n')
-
-			if _, err := handler.Write(ts, data); err != nil {
-				log.Printf("Failed to write data for %s: %v", msg.Stream, err)
-			}
-
-			c.mu.Lock()
-			c.stats.ProcessedCount++
-			c.mu.Unlock()
+	for msg := range msgs {
+		handler, exists := c.handlers[msg.Stream]
+		if !exists {
+			log.Printf("No handler for stream %s", msg.Stream)
+			continue
 		}
+
+		var evt eventTime
+		_ = json.Unmarshal(msg.Data, &evt)
+
+		eventTimeMs, _ := evt.E.Int64()
+		if eventTimeMs == 0 {
+			eventTimeMs = time.Now().UnixMilli()
+		}
+		ts := time.UnixMilli(eventTimeMs).UTC()
+
+		data := append([]byte(nil), msg.Data...)
+		data = append(data, '\n')
+
+		if _, err := handler.Write(ts, data); err != nil {
+			log.Printf("Failed to write data for %s: %v", msg.Stream, err)
+			continue
+		}
+
+		c.mu.Lock()
+		c.stats.ProcessedCount++
+		c.lastWrite[msg.Stream] = time.Now()
+		c.mu.Unlock()
 	}
 }
 
@@ -163,14 +164,22 @@ func (c *StreamCollector) runWatchdog(ctx context.Context, interval time.Duratio
 	}
 }
 
+// checkHealth reports a watchdog failure for any stream that has not been
+// written to disk within its stale_timeout. It uses write times rather than
+// receive times so that a stream whose writes are failing counts as unhealthy.
 func (c *StreamCollector) checkHealth() {
-	lastTimes := c.streamer.LastMessageTimes()
+	c.mu.Lock()
+	lastTimes := make(map[string]time.Time, len(c.lastWrite))
+	for k, v := range c.lastWrite {
+		lastTimes[k] = v
+	}
+	c.mu.Unlock()
 	now := time.Now()
 
 	for _, s := range c.cfg.Streams {
 		lastTime, exists := lastTimes[s.Stream]
 		if !exists {
-			log.Printf("Stream %s never received data", s.Stream)
+			log.Printf("Stream %s never wrote data", s.Stream)
 			_ = c.notifier.NotifyError(fmt.Sprintf("Stream %s never initialized", s.Stream))
 			continue
 		}

@@ -29,8 +29,9 @@ nix develop --command make clean    # Remove bin/
 
 ## Key Patterns
 
+- **Dead-connection detection**: each connection has a read deadline (`read_timeout`, default 300 s) that is extended by every data frame and every server ping; a half-open connection is closed and redialled.
 - **23-hour reconnection cycle**: Avoids Binance's 24-hour limit. A warm secondary connection is started, duplicate detection via `MessageCache` ensures zero message loss during the switchover.
-- **Watchdog**: Streams signal unhealthy if no data within their per-stream `stale_timeout` (default 10 s); REST endpoints signal unhealthy if poll misses its `2x polling_interval + 60 s` window (or `2x start_delay + 60 s` before the start_delay elapses).
+- **Watchdog**: Streams signal unhealthy if no data is successfully *written* within their per-stream `stale_timeout` (default 10 s), so failing writes are caught, not just a silent socket; REST endpoints signal unhealthy if poll misses its `2x polling_interval + 60 s` window (or `2x start_delay + 60 s` before the start_delay elapses).
 - **Concurrency**: Use mutexes or channels for all shared state. Avoid allocations in the hot message-processing path.
 - **Error handling**: Wrap errors with context using `fmt.Errorf("...: %w", err)`. Call `notifier.NotifyError` on critical failures.
 - **File format**: Always Gzip-compressed JSONL — do not change without a migration plan.

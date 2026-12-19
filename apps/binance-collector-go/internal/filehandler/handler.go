@@ -2,8 +2,10 @@ package filehandler
 
 import (
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -65,31 +67,43 @@ func NewDatetimeFileHandler(name, pattern, dtFormat, timezone string) (*Datetime
 
 func (h *DatetimeFileHandler) getFilepath(dt time.Time) string {
 	dtStr := dt.In(h.location).Format(h.dtFormat)
-	// Go's time format uses 2006-01-02, but if the user provided %Y-%m-%d, we should ideally handle it.
-	// However, the plan says we should follow Go best practices.
-	// But the Python config uses %Y-%m-%d.
-	// Let's assume the user will provide Go-style format strings in the config for the Go version,
-	// or we could do a simple translation if needed.
-	// The Python code: dt_str = dt.astimezone(self.dt_timezone).strftime(self.dt_format)
-
 	path := strings.ReplaceAll(h.filepathPattern, "{name}", h.name)
 	path = strings.ReplaceAll(path, "{dt}", dtStr)
 	return path
 }
 
-func (h *DatetimeFileHandler) updateHandle(path string) error {
+// closeCurrent closes the current gzip writer and file and resets the handler
+// to "no file open", even if closing fails. Resetting unconditionally matters:
+// a half-closed writer left in place would make every later write fail.
+func (h *DatetimeFileHandler) closeCurrent() error {
+	var errs []error
 	if h.gzipWriter != nil {
 		if err := h.gzipWriter.Close(); err != nil {
-			return fmt.Errorf("failed to close gzip writer: %w", err)
+			errs = append(errs, fmt.Errorf("gzip close: %w", err))
 		}
+		h.gzipWriter = nil
 	}
 	if h.currentTracker != nil {
 		h.totalBytesWritten += h.currentTracker.bytesWritten.Load()
+		h.currentTracker = nil
 	}
 	if h.currentFile != nil {
 		if err := h.currentFile.Close(); err != nil {
-			return fmt.Errorf("failed to close current file: %w", err)
+			errs = append(errs, fmt.Errorf("file close: %w", err))
 		}
+		h.currentFile = nil
+	}
+	h.currentFilepath = ""
+	return errors.Join(errs...)
+}
+
+// updateHandle switches to path. A failure to close the previous file is
+// logged rather than returned: the new data can still be written, and failing
+// the write would lose it too. If opening path fails the handler is left with
+// no file open, so the next Write retries the open.
+func (h *DatetimeFileHandler) updateHandle(path string) error {
+	if err := h.closeCurrent(); err != nil {
+		log.Printf("File handler %s: closing previous file: %v", h.name, err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
@@ -110,6 +124,9 @@ func (h *DatetimeFileHandler) updateHandle(path string) error {
 }
 
 // Write writes data to the current file, rotating if necessary.
+//
+// gzip.Writer errors are sticky, so after a failed write or flush the current
+// file is closed and the next Write reopens it, starting a new gzip member.
 func (h *DatetimeFileHandler) Write(dt time.Time, data []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -123,11 +140,13 @@ func (h *DatetimeFileHandler) Write(dt time.Time, data []byte) (int, error) {
 
 	n, err := h.gzipWriter.Write(data)
 	if err != nil {
+		_ = h.closeCurrent()
 		return n, fmt.Errorf("failed to write to gzip writer: %w", err)
 	}
 
 	// Flush after write for durability (trades performance for reliability)
 	if err := h.gzipWriter.Flush(); err != nil {
+		_ = h.closeCurrent()
 		return n, fmt.Errorf("failed to flush gzip writer: %w", err)
 	}
 
@@ -139,27 +158,8 @@ func (h *DatetimeFileHandler) Close() error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	var errs []string
-	if h.gzipWriter != nil {
-		if err := h.gzipWriter.Close(); err != nil {
-			errs = append(errs, fmt.Sprintf("gzip close: %v", err))
-		}
-		h.gzipWriter = nil
-	}
-	if h.currentTracker != nil {
-		h.totalBytesWritten += h.currentTracker.bytesWritten.Load()
-		h.currentTracker = nil
-	}
-	if h.currentFile != nil {
-		if err := h.currentFile.Close(); err != nil {
-			errs = append(errs, fmt.Sprintf("file close: %v", err))
-		}
-		h.currentFile = nil
-	}
-	h.currentFilepath = ""
-
-	if len(errs) > 0 {
-		return fmt.Errorf("errors closing handler: %s", strings.Join(errs, "; "))
+	if err := h.closeCurrent(); err != nil {
+		return fmt.Errorf("errors closing handler: %w", err)
 	}
 	return nil
 }
@@ -169,14 +169,9 @@ func (h *DatetimeFileHandler) TotalBytesWritten() int64 {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// Add currently written bytes to previous total
 	current := int64(0)
 	if h.currentTracker != nil {
 		current = h.currentTracker.bytesWritten.Load()
 	}
-	// We don't accumulate totalBytesWritten when closing files in this implementation,
-	// but we could. Python version:
-	// self.bytes_written += bytes_written
-	// Let's match that.
 	return h.totalBytesWritten + current
 }

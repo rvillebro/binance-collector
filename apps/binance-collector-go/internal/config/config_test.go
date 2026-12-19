@@ -36,6 +36,9 @@ func TestLoadStreamConfig_Defaults(t *testing.T) {
 	if cfg.Timeout != DefaultStreamTimeout {
 		t.Errorf("expected Timeout %v, got %v", DefaultStreamTimeout, cfg.Timeout)
 	}
+	if cfg.ReadTimeout != DefaultStreamReadTimeout {
+		t.Errorf("expected ReadTimeout %v, got %v", DefaultStreamReadTimeout, cfg.ReadTimeout)
+	}
 	if cfg.ConnectionLimit != DefaultStreamConnectionLimit {
 		t.Errorf("expected ConnectionLimit %d, got %d", DefaultStreamConnectionLimit, cfg.ConnectionLimit)
 	}
@@ -241,6 +244,15 @@ func TestLoadConfig_Invalid(t *testing.T) {
 		_, err := LoadStreamConfig(path)
 		if err == nil {
 			t.Error("expected error for missing stream name, got nil")
+		}
+	})
+
+	t.Run("negative read_timeout", func(t *testing.T) {
+		path := filepath.Join(tmpDir, "negative_read_timeout.json")
+		_ = os.WriteFile(path, []byte(`{"read_timeout": -1, "streams": [{"name": "t", "stream": "s"}]}`), 0644)
+		_, err := LoadStreamConfig(path)
+		if err == nil {
+			t.Error("expected error for negative read_timeout, got nil")
 		}
 	})
 

@@ -22,6 +22,7 @@ type StreamCollectorConfig struct {
 	BaseURL                string         `json:"base_url"`
 	RefreshInterval        float64        `json:"refresh_interval"` // seconds
 	Timeout                float64        `json:"timeout"`          // seconds
+	ReadTimeout            float64        `json:"read_timeout"`     // seconds without any frame before reconnecting
 	ConnectionLimit        int            `json:"connection_limit"`
 	ConnectionLimitPerHost int            `json:"connection_limit_per_host"`
 	Streams                []StreamConfig `json:"streams"`
@@ -54,6 +55,7 @@ const (
 	DefaultStreamBaseURL                = "wss://data-stream.binance.vision"
 	DefaultStreamRefreshInterval        = 82800.0 // 23 hours
 	DefaultStreamTimeout                = 30.0
+	DefaultStreamReadTimeout            = 300.0 // 5 minutes; covers Binance's 20 s (spot) and 3 min (futures) pings
 	DefaultStreamConnectionLimit        = 100
 	DefaultStreamConnectionLimitPerHost = 30
 	DefaultStreamStaleTimeout           = 10.0
@@ -93,6 +95,12 @@ func LoadStreamConfig(path string) (*StreamCollectorConfig, error) {
 	}
 	if cfg.Timeout == 0 {
 		cfg.Timeout = DefaultStreamTimeout
+	}
+	if cfg.ReadTimeout == 0 {
+		cfg.ReadTimeout = DefaultStreamReadTimeout
+	}
+	if cfg.ReadTimeout < 0 {
+		return nil, fmt.Errorf("read_timeout must be positive, got %v", cfg.ReadTimeout)
 	}
 	if cfg.ConnectionLimit == 0 {
 		cfg.ConnectionLimit = DefaultStreamConnectionLimit

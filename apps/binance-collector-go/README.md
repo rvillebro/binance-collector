@@ -74,6 +74,8 @@ The application uses JSON configuration files. Note: `dt_format` uses Go referen
 }
 ```
 
+`read_timeout` (seconds, default 300) is how long a connection may go without any frame, data or ping, before it is treated as dead and redialled. Binance pings every 20 s on spot and every 3 min on futures.
+
 ## Development
 
 Run tests, formatting, and linting via the Makefile (`make test`, `make format`, `make lint`) — see the AGENTS.md in this directory.

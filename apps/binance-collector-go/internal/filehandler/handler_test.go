@@ -111,3 +111,62 @@ func verifyFile(t *testing.T, path string, expected []byte) {
 		t.Errorf("unexpected content in %s: got %q, want %q", path, string(content), string(expected))
 	}
 }
+
+// A failed rotation (e.g. the new file cannot be opened) must not leave the
+// handler stuck: once the cause is gone, writes must succeed again, and the
+// byte counter must not double-count the previous file.
+func TestDatetimeFileHandler_RecoversAfterOpenFailure(t *testing.T) {
+	tmpDir := t.TempDir()
+	pattern := filepath.Join(tmpDir, "{name}/{dt}.jsonl.gz")
+	h, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC")
+	if err != nil {
+		t.Fatalf("failed to create handler: %v", err)
+	}
+	defer func() { _ = h.Close() }()
+
+	day1 := time.Date(2025, 1, 29, 12, 0, 0, 0, time.UTC)
+	day2 := day1.Add(24 * time.Hour)
+	f1 := filepath.Join(tmpDir, "test", "2025-01-29.jsonl.gz")
+	f2 := filepath.Join(tmpDir, "test", "2025-01-30.jsonl.gz")
+
+	if _, err := h.Write(day1, []byte("a\n")); err != nil {
+		t.Fatalf("write day1: %v", err)
+	}
+
+	// Block the day2 path with a directory so OpenFile fails.
+	if err := os.Mkdir(f2, 0755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if _, err := h.Write(day2, []byte("lost\n")); err == nil {
+		t.Fatal("expected write to blocked path to fail")
+	}
+	if _, err := h.Write(day2, []byte("lost\n")); err == nil {
+		t.Fatal("expected second write to blocked path to fail")
+	}
+
+	// Clear the cause: the handler must recover.
+	if err := os.Remove(f2); err != nil {
+		t.Fatalf("remove: %v", err)
+	}
+	if _, err := h.Write(day2, []byte("b\n")); err != nil {
+		t.Fatalf("write after recovery: %v", err)
+	}
+	if err := h.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	verifyFile(t, f1, []byte("a\n"))
+	verifyFile(t, f2, []byte("b\n"))
+
+	var onDisk int64
+	for _, p := range []string{f1, f2} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		onDisk += fi.Size()
+	}
+	if got := h.TotalBytesWritten(); got != onDisk {
+		t.Errorf("TotalBytesWritten = %d, want %d (bytes on disk)", got, onDisk)
+	}
+}
