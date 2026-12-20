@@ -5,7 +5,7 @@ import pathlib
 import time
 from collections.abc import Awaitable
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 import aiohttp
 
@@ -26,6 +26,20 @@ async def wait_with_timeout(fut: Awaitable[Any], timeout: float) -> bool:
     return True
 
 
+DEFAULT_RETRY_AFTER = 60.0
+
+
+def parse_retry_after(value: str | None) -> float:
+    """Return the seconds to wait from a Retry-After header, or DEFAULT_RETRY_AFTER if absent or not a number."""
+    if value is None:
+        return DEFAULT_RETRY_AFTER
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        # Retry-After may also be an HTTP-date; we don't parse that form.
+        return DEFAULT_RETRY_AFTER
+
+
 class RestCollector(BaseCollector):
     """Handles data collection from multiple REST endpoints and writing to separate files."""
 
@@ -40,6 +54,8 @@ class RestCollector(BaseCollector):
         connection_limit: int = RestCollectorConfig.model_fields["connection_limit"].default,
         connection_limit_per_host: int = RestCollectorConfig.model_fields["connection_limit_per_host"].default,
     ) -> None:
+        if not endpoints:
+            raise ValueError("RestCollector needs at least one endpoint")
         super().__init__(
             out_dir=out_dir,
             timeout=timeout,
@@ -56,7 +72,7 @@ class RestCollector(BaseCollector):
         self._active_endpoints: dict[str, bool] = {}
 
         for ep in self.endpoints:
-            self._register_file_handler(ep.path, ep.name, ep.file_pattern, ep.dt_format, ep.dt_timezone)
+            self._register_file_handler(ep.name, ep.name, ep.file_pattern, ep.dt_format, ep.dt_timezone)
 
     def health_check(self) -> bool:
         """Check if all endpoints are healthy.
@@ -121,13 +137,13 @@ class RestCollector(BaseCollector):
             return
         self._active_endpoints[endpoint.name] = True
         try:
-            file_handler = self.file_handlers.get(endpoint.path)
+            file_handler = self.file_handlers.get(endpoint.name)
             if not file_handler:
                 raise ValueError(f"No file handler found for endpoint '{endpoint.name}' ('{endpoint.path}')")
             while not self._stop_event.is_set():
                 iter_start = time.monotonic()
                 response_data = await self._poll_endpoint(endpoint)
-                if response_data:
+                if response_data is not None:
                     self._last_poll_times[endpoint.name] = time.monotonic()
                     response_time = datetime.now(UTC)
                     json_line = json.dumps(response_data) + "\n"
@@ -151,19 +167,21 @@ class RestCollector(BaseCollector):
             )
             raise
 
-    async def _poll_endpoint(self, endpoint: RestEndpointConfig) -> dict[str, Any] | None:
-        """Poll a single endpoint with retry logic and return the JSON response."""
+    async def _poll_endpoint(self, endpoint: RestEndpointConfig) -> Any | None:
+        """Poll a single endpoint with retry logic and return the decoded JSON response.
+
+        Returns None if every attempt failed. A valid empty body (``[]`` or ``{}``) is returned as is.
+        """
         url = f"{self.base_url}/{endpoint.path}"
 
         for attempt in range(self.max_retries + 1):
             try:
                 async with self.session.get(url) as response:
                     if 200 <= response.status < 300:
-                        data = await response.json()
-                        return cast(dict[str, Any], data)
+                        return await response.json()
 
                     if response.status == 429:
-                        delay = float(response.headers.get("Retry-After", 60.0))
+                        delay = parse_retry_after(response.headers.get("Retry-After"))
                     elif 500 <= response.status < 600:
                         delay = float(self.exponential_base**attempt)
                     else:
@@ -174,10 +192,11 @@ class RestCollector(BaseCollector):
                         )
                         return None
 
-            except (TimeoutError, aiohttp.ClientError) as e:
+            except (TimeoutError, aiohttp.ClientError, ValueError) as e:
+                # ValueError covers a 2xx body that is not valid JSON (json.JSONDecodeError).
                 delay = float(self.exponential_base**attempt)
                 logger.warning(
-                    "Connection error for endpoint '%s' (attempt %d/%d): %s",
+                    "Request error for endpoint '%s' (attempt %d/%d): %s",
                     endpoint.name,
                     attempt + 1,
                     self.max_retries + 1,

@@ -52,6 +52,8 @@ Example configs live in [`configs/`](./configs).
 
 Pass the output directory via `--out-dir` (defaults to the current working directory).
 
+A config must list at least one stream (or endpoint, for REST). Every `name` must be unique, and so must every `stream`: a config that breaks either rule is rejected at startup.
+
 ### REST Config (`rest_config.json`)
 
 ```json
