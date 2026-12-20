@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import io
 import logging
 import os
@@ -12,6 +13,7 @@ import pytest
 from binance_collector.collector.base import BaseCollector
 from binance_collector.runner import RunProfile, format_bytes, format_elapsed_time, run
 from rich.console import Console
+from rich.markup import escape
 
 PROFILE = RunProfile(
     title="Starting Fake Collection",
@@ -183,3 +185,47 @@ def test_format_bytes(count: int, expected: str) -> None:
 )
 def test_format_elapsed_time(seconds: float, expected: str) -> None:
     assert format_elapsed_time(seconds) == expected
+
+
+class StubbornCollector(FakeCollector):
+    """Hears stop() but never finishes on its own, like a collector stuck in shutdown."""
+
+    def __init__(self, out_dir: pathlib.Path) -> None:
+        super().__init__(out_dir)
+        self.cancelled = False
+
+    async def collect(self) -> None:
+        self.collect_started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
+async def test_second_signal_forces_shutdown(tmp_path: pathlib.Path) -> None:
+    collector = StubbornCollector(tmp_path)
+    running = asyncio.create_task(run(collector, PROFILE, tmp_path, console=None))
+    await asyncio.wait_for(collector.collect_started.wait(), timeout=5)
+
+    signal.raise_signal(signal.SIGTERM)
+    await asyncio.sleep(0.05)
+    assert not running.done()  # the first signal only asks the collector to stop
+    assert collector.stop_calls == 1
+
+    signal.raise_signal(signal.SIGTERM)
+    with pytest.raises(RuntimeError, match="forced shutdown"):
+        await asyncio.wait_for(running, timeout=5)
+    assert collector.cancelled
+
+
+async def test_names_with_markup_are_shown_literally(tmp_path: pathlib.Path) -> None:
+    console = _recording_console()
+    profile = dataclasses.replace(PROFILE, item_lines=["[cyan]" + escape("depth[/v3]") + "[/cyan]"])
+
+    await run(FakeCollector(tmp_path / "out[/x]"), profile, tmp_path / "out[/x]", console=console)
+
+    assert isinstance(console.file, io.StringIO)
+    output = console.file.getvalue()
+    assert "depth[/v3]" in output
+    assert "out[/x]" in output

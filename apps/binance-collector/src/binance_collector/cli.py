@@ -7,6 +7,7 @@ from typing import Annotated
 import typer
 from pydantic import BaseModel, ValidationError
 from rich.console import Console
+from rich.markup import escape
 
 from binance_collector.collector.base import BaseCollector
 from binance_collector.collector.rest import RestCollector
@@ -71,7 +72,7 @@ def collect_rest(config_path: ConfigPath, out_dir: OutDir) -> None:
         startup_log=f"Collecting {len(endpoints)} endpoints: "
         + ", ".join(f"{e.name} ({e.polling_interval}s)" for e in endpoints),
         items_heading="Endpoints",
-        item_lines=[f"[cyan]{e.name}[/cyan] ({e.polling_interval}s)" for e in endpoints],
+        item_lines=[f"[cyan]{escape(e.name)}[/cyan] ({e.polling_interval}s)" for e in endpoints],
         noun="requests",
         rate_label="req/sec",
     )
@@ -100,7 +101,7 @@ def collect_stream(config_path: ConfigPath, out_dir: OutDir) -> None:
         activity=f"Collecting {len(streams)} streams",
         startup_log=f"Collecting {len(streams)} streams: " + ", ".join(s.name for s in streams),
         items_heading="Streams",
-        item_lines=[f"[cyan]{s.name}[/cyan]" for s in streams],
+        item_lines=[f"[cyan]{escape(s.name)}[/cyan]" for s in streams],
         noun="messages",
         rate_label="msg/sec",
         extra_banner_lines=[

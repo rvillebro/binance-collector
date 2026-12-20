@@ -3,12 +3,13 @@ import json
 import pathlib
 import shutil
 import tempfile
+import time
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
 import pytest
-from binance_collector.collector.rest import DEFAULT_RETRY_AFTER, RestCollector, parse_retry_after
+from binance_collector.collector.rest import DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER, RestCollector, parse_retry_after
 from binance_collector.collector.stream import StreamCollector
 from binance_collector.config import RestCollectorConfig, RestEndpointConfig, StreamCollectorConfig, StreamConfig
 from pydantic import ValidationError
@@ -231,7 +232,10 @@ class TestRestPolling:
         bad = _response(200, json=json.JSONDecodeError("cut off", "{", 1))
         session = _mock_session(bad, _response(200, {"ok": True}))
 
-        with patch.object(RestCollector, "session", new=session), patch("asyncio.sleep", AsyncMock()):
+        with (
+            patch.object(RestCollector, "session", new=session),
+            patch.object(collector, "_wait_unless_stopped", AsyncMock(return_value=False)),
+        ):
             assert await collector._poll_endpoint(endpoints[0]) == {"ok": True}
 
     async def test_http_date_retry_after_falls_back_to_default(self, tmp_path: pathlib.Path) -> None:
@@ -240,9 +244,12 @@ class TestRestPolling:
         limited = _response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})
         session = _mock_session(limited, _response(200, {"ok": True}))
 
-        with patch.object(RestCollector, "session", new=session), patch("asyncio.sleep", AsyncMock()) as sleep:
+        with (
+            patch.object(RestCollector, "session", new=session),
+            patch.object(collector, "_wait_unless_stopped", AsyncMock(return_value=False)) as wait,
+        ):
             assert await collector._poll_endpoint(endpoints[0]) == {"ok": True}
-        sleep.assert_awaited_once_with(DEFAULT_RETRY_AFTER)
+        wait.assert_awaited_once_with(DEFAULT_RETRY_AFTER)
 
     @pytest.mark.parametrize(
         ("value", "expected"),
@@ -288,3 +295,61 @@ class TestEmptyAndDuplicateConfig:
             StreamCollectorConfig(streams=[StreamConfig(name="btc", stream="a"), StreamConfig(name="btc", stream="b")])
         with pytest.raises(ValidationError, match="duplicate stream: a"):
             StreamCollectorConfig(streams=[StreamConfig(name="x", stream="a"), StreamConfig(name="y", stream="a")])
+
+
+class TestRestRetryLimits:
+    def test_health_threshold_covers_timed_out_retries(self, tmp_path: pathlib.Path) -> None:
+        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=5)]
+        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path, timeout=30, max_retries=3)
+        # Four attempts that each time out after 30 s, plus backoff: 127 s since the last success.
+        collector._active_endpoints["ticker"] = True
+        collector._last_poll_times["ticker"] = time.monotonic() - 127
+
+        assert collector.health_check()
+
+    def test_retry_after_is_capped(self) -> None:
+        assert parse_retry_after("100000") == MAX_RETRY_AFTER
+
+    async def test_stop_ends_a_retry_wait(self, tmp_path: pathlib.Path) -> None:
+        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=3600)]
+        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path, max_retries=3)
+        session = _mock_session(_response(429, headers={"Retry-After": "60"}))
+
+        with patch.object(RestCollector, "session", new=session):
+            polling = asyncio.create_task(collector._poll_endpoint(endpoints[0]))
+            await asyncio.sleep(0.05)
+            await collector.stop()
+            assert await asyncio.wait_for(polling, timeout=5) is None
+        assert session.get.call_count == 1
+
+
+class _HangingStreamer(_FailingStreamer):
+    async def __anext__(self) -> dict[str, object]:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+
+class TestCancellation:
+    async def test_cancelled_rest_collect_reports_cancelled(self, tmp_path: pathlib.Path) -> None:
+        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=3600)]
+        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path)
+
+        with patch.object(collector, "_poll_endpoint", AsyncMock(return_value=None)):
+            collecting = asyncio.create_task(collector.collect())
+            await asyncio.sleep(0.05)
+            collecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await collecting
+        assert collecting.cancelled()
+
+    async def test_cancelled_stream_collect_reports_cancelled(self, tmp_path: pathlib.Path) -> None:
+        streams = [StreamConfig(name="btc", stream="btcusdt@aggTrade")]
+        collector = StreamCollector(streams=streams, out_dir=tmp_path)
+
+        with patch.object(StreamCollector, "streamer", new=_HangingStreamer()):
+            collecting = asyncio.create_task(collector.collect())
+            await asyncio.sleep(0.05)
+            collecting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await collecting
+        assert collecting.cancelled()
