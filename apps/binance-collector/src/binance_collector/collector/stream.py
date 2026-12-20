@@ -27,6 +27,8 @@ class StreamCollector(BaseCollector):
         connection_limit: int = StreamCollectorConfig.model_fields["connection_limit"].default,
         connection_limit_per_host: int = StreamCollectorConfig.model_fields["connection_limit_per_host"].default,
     ):
+        if not streams:
+            raise ValueError("StreamCollector needs at least one stream")
         super().__init__(
             out_dir=out_dir,
             timeout=timeout,
@@ -84,7 +86,8 @@ class StreamCollector(BaseCollector):
     async def collect(self) -> None:
         """Collect data from the multi-stream and route to appropriate file handlers.
 
-        A bad message is logged and skipped; any other failure is logged and raised.
+        A bad message is logged and skipped; any other failure is logged and raised,
+        including the stream ending without a stop request.
         """
         try:
             async with self.streamer:
@@ -138,6 +141,11 @@ class StreamCollector(BaseCollector):
                     except Exception:
                         logger.exception("StreamCollector message processing error")
                         continue
+
+            # The streamer ends iteration quietly when its own loop dies (its __aexit__
+            # swallows the error), so a stream that ends without a stop request is a failure.
+            if not self._stop_event.is_set():
+                raise RuntimeError("Websocket stream ended without a stop request")
 
         except asyncio.CancelledError:
             logger.debug("StreamCollector cancelled")
