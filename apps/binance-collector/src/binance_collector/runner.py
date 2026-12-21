@@ -18,6 +18,7 @@ from datetime import datetime
 from typing import Any
 
 from rich.console import Console
+from rich.markup import escape
 from sd_notify import AsyncWatchdog, SystemdManager
 
 from binance_collector.collector.base import BaseCollector
@@ -47,7 +48,8 @@ class RunProfile:
     items_heading
         Banner label for the item list, e.g. ``"Endpoints"``.
     item_lines
-        One banner line per endpoint or stream; Rich markup allowed.
+        One banner line per endpoint or stream; Rich markup allowed, so escape
+        names taken from the config with ``rich.markup.escape``.
     noun
         Plural word for ``collector.items_processed``, e.g. ``"requests"``.
     rate_label
@@ -79,15 +81,19 @@ async def run(
     status spinner and an end summary; pass ``None`` under systemd, where status
     goes to systemd and the summary to the log.
 
+    The first shutdown signal asks the collector to stop. A second one cancels
+    the collection outright, and any later one gets the default signal handling
+    (Ctrl+C raises KeyboardInterrupt, SIGTERM kills the process).
+
     If ``collector.collect()`` raises, the watchdog is still stopped and the
-    exception propagates to the caller.
+    exception propagates to the caller. A forced shutdown raises RuntimeError.
     """
     systemd = SystemdManager()
     watchdog = AsyncWatchdog(systemd, collector.health_check)
 
     start = time.monotonic()
     collection_task = asyncio.create_task(collector.collect())
-    with _shutdown_on_signals(collector.stop):
+    with _shutdown_on_signals(collector.stop, force=collection_task.cancel):
         await watchdog.start()
         try:
             logger.info("%s", profile.startup_log)
@@ -103,6 +109,8 @@ async def run(
         finally:
             await watchdog.stop()
 
+    if collection_task.cancelled():
+        raise RuntimeError("Collection was cancelled by a forced shutdown")
     collection_task.result()  # re-raise a collector failure; a failed run gets no summary
 
     if console:
@@ -130,24 +138,42 @@ class _SystemdStatus(AbstractContextManager["_SystemdStatus"]):
 
 
 @contextmanager
-def _shutdown_on_signals(stop: Callable[[], Coroutine[Any, Any, Any]]) -> Generator[None]:
-    """While active, SIGINT/SIGABRT/SIGTERM schedule *stop* instead of killing the process."""
+def _shutdown_on_signals(
+    stop: Callable[[], Coroutine[Any, Any, Any]],
+    force: Callable[[], Any],
+) -> Generator[None]:
+    """While active, SIGINT/SIGABRT/SIGTERM stop the run in steps instead of killing the process.
+
+    The first signal schedules *stop*. The second calls *force* and gives the signals back
+    their default handling, so a third one reaches the process even if *force* hangs.
+    """
     loop = asyncio.get_running_loop()
     stopping: set[asyncio.Task[Any]] = set()  # keep a reference so the task is not garbage-collected
+    signals_seen = 0
+
+    def remove_handlers() -> None:
+        for sig in _SHUTDOWN_SIGNALS:
+            loop.remove_signal_handler(sig)
 
     def handle(sig: signal.Signals) -> None:
-        logger.info("Received %s (%d) signal, shutting down gracefully", sig.name, sig.value)
-        task = loop.create_task(stop())
-        stopping.add(task)
-        task.add_done_callback(stopping.discard)
+        nonlocal signals_seen
+        signals_seen += 1
+        if signals_seen == 1:
+            logger.info("Received %s (%d) signal, shutting down gracefully", sig.name, sig.value)
+            task = loop.create_task(stop())
+            stopping.add(task)
+            task.add_done_callback(stopping.discard)
+        else:
+            logger.warning("Received %s (%d) signal again, forcing shutdown", sig.name, sig.value)
+            remove_handlers()
+            force()
 
     for sig in _SHUTDOWN_SIGNALS:
         loop.add_signal_handler(sig, handle, sig)
     try:
         yield
     finally:
-        for sig in _SHUTDOWN_SIGNALS:
-            loop.remove_signal_handler(sig)
+        remove_handlers()
 
 
 def _status_line(profile: RunProfile, collector: BaseCollector, elapsed: float) -> str:
@@ -171,7 +197,7 @@ def _banner(profile: RunProfile, out_dir: pathlib.Path) -> str:
 📊 [bold]{profile.items_heading}:[/bold] {len(profile.item_lines)} items
 {items}
 
-📁 [bold]Output:[/bold] {out_dir}
+📁 [bold]Output:[/bold] {escape(str(out_dir))}
    Config: [yellow]via JSON config file[/yellow]
 {extra}
 🕐 [bold]Started at:[/bold] {_now()}

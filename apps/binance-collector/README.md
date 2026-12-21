@@ -7,7 +7,7 @@ A high-performance Python service for collecting real-time and historical data f
 -   **Dual Collection Modes**: Supports both real-time WebSocket streams and periodic REST API polling.
 -   **Robust Streaming**: Automatically manages WebSocket connections using `binance-core`, including periodic reconnections (every 23 hours) to maintain stability.
 -   **Efficient Storage**: Saves data in gzip-compressed JSONL files, organized by stream/endpoint and date.
--   **Graceful Shutdown**: Properly handles termination signals (SIGINT, SIGTERM) to ensure all data is flushed and connections are closed cleanly.
+-   **Graceful Shutdown**: Properly handles termination signals (SIGINT, SIGTERM) to ensure all data is flushed and connections are closed cleanly. A second signal forces the shutdown if the clean one hangs.
 -   **Health Monitoring**: Integrated systemd watchdog support and health checks for both stream and REST collectors.
 -   **Modern UI**: Rich terminal interface with live status and end-of-run statistics.
 

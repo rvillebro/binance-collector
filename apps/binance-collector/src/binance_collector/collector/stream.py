@@ -149,6 +149,7 @@ class StreamCollector(BaseCollector):
 
         except asyncio.CancelledError:
             logger.debug("StreamCollector cancelled")
+            raise
         except Exception:
             logger.exception("StreamCollector error")
             raise

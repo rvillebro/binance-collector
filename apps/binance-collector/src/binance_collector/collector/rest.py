@@ -27,14 +27,19 @@ async def wait_with_timeout(fut: Awaitable[Any], timeout: float) -> bool:
 
 
 DEFAULT_RETRY_AFTER = 60.0
+MAX_RETRY_AFTER = 300.0
 
 
 def parse_retry_after(value: str | None) -> float:
-    """Return the seconds to wait from a Retry-After header, or DEFAULT_RETRY_AFTER if absent or not a number."""
+    """Return the seconds to wait from a Retry-After header.
+
+    Falls back to DEFAULT_RETRY_AFTER if the header is absent or not a number, and is capped at
+    MAX_RETRY_AFTER so the health check can bound how long one poll may take.
+    """
     if value is None:
         return DEFAULT_RETRY_AFTER
     try:
-        return max(0.0, float(value))
+        return min(max(0.0, float(value)), MAX_RETRY_AFTER)
     except ValueError:
         # Retry-After may also be an HTTP-date; we don't parse that form.
         return DEFAULT_RETRY_AFTER
@@ -67,12 +72,21 @@ class RestCollector(BaseCollector):
         self.max_retries = max_retries
         self.exponential_base = exponential_base
 
-        self._max_poll_duration = sum(self.exponential_base**i for i in range(self.max_retries))
+        self._max_poll_duration = self._worst_case_poll_duration()
         self._last_poll_times: dict[str, float] = {}
         self._active_endpoints: dict[str, bool] = {}
 
         for ep in self.endpoints:
             self._register_file_handler(ep.name, ep.name, ep.file_pattern, ep.dt_format, ep.dt_timezone)
+
+    def _worst_case_poll_duration(self) -> float:
+        """Longest one _poll_endpoint call can take: every attempt times out and every retry waits its longest.
+
+        A retry waits either the exponential backoff or a capped Retry-After, whichever applies.
+        """
+        requests = (self.max_retries + 1) * self.timeout
+        waits = sum(max(float(self.exponential_base**i), MAX_RETRY_AFTER) for i in range(self.max_retries))
+        return requests + waits
 
     def health_check(self) -> bool:
         """Check if all endpoints are healthy.
@@ -122,6 +136,7 @@ class RestCollector(BaseCollector):
                     raise error
         except asyncio.CancelledError:
             logger.debug("RestCollector cancelled")
+            raise
         finally:
             for task in polling_tasks:
                 task.cancel()
@@ -159,6 +174,7 @@ class RestCollector(BaseCollector):
                 endpoint.name,
                 endpoint.path,
             )
+            raise
         except Exception:
             logger.exception(
                 "RestCollector endpoint '%s' ('%s') error",
@@ -211,9 +227,14 @@ class RestCollector(BaseCollector):
                     self.max_retries + 1,
                     delay,
                 )
-                await asyncio.sleep(delay)
+                if await self._wait_unless_stopped(delay):
+                    return None
 
         return None
+
+    async def _wait_unless_stopped(self, delay: float) -> bool:
+        """Wait *delay* seconds before a retry; return True early if the collector is stopped meanwhile."""
+        return await wait_with_timeout(self._stop_event.wait(), delay)
 
     async def stop(self) -> None:
         """Stop the data collection."""

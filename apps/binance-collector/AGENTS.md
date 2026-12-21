@@ -17,7 +17,7 @@ binance-collector rest <config_path>
 |--------|---------------|
 | `cli.py` | Typer CLI; each command loads its config, builds its collector and a `RunProfile`, then calls `run()` |
 | `runner.py` | `run()` — the service lifecycle shared by every collector: signals, systemd watchdog and status, banner and end summary |
-| `logging_setup.py` | Rich logging on a terminal, plain text under systemd |
+| `logging_setup.py` | Rich logging on a terminal, plain text under systemd; covers the `binance_core` and `sd_notify` loggers too |
 | `config.py` | Pydantic config models (`StreamCollectorConfig`, `RestCollectorConfig`) |
 | `file_handlers.py` | `DatetimeFileHandler` — Gzip JSONL with `{name}/{dt}.jsonl.gz` rotation |
 | `collector/base.py` | `BaseCollector` — the interface `run()` drives (`collect`, `stop`, `health_check`, `items_processed`, `total_bytes_written`) plus shared file handling |
@@ -28,9 +28,9 @@ binance-collector rest <config_path>
 
 - **23-hour reconnection cycle**: Avoids Binance's 24-hour WebSocket limit (implemented in `binance-core`).
 - **Event time for rotation**: Streams use the `E` (event time) field; REST uses poll time.
-- **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + 60 s`. Use the `sd-notify` package for all systemd communication.
-- **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`.
-- **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`.
+- **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + worst-case poll + 60 s`, where the worst-case poll is every attempt timing out plus the longest retry waits (`Retry-After` is capped at 300 s for this). Use the `sd-notify` package for all systemd communication.
+- **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`, including any retry wait. A second signal cancels `collect()` (the run fails with exit 1); after that, signals get their default handling.
+- **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`, and re-raise `asyncio.CancelledError` after cleanup.
 - **File format**: Always JSONL + Gzip. Do not change the naming convention without a migration plan for existing data.
 
 ## Constraints
