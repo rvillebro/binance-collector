@@ -309,19 +309,25 @@ func TestRestCollector_HealthCheck_TwoPhase(t *testing.T) {
 	}
 }
 
-func TestRestCollector_HandlerKeyedByPath(t *testing.T) {
+func TestRestCollector_HandlersKeyedByName(t *testing.T) {
 	tmpDir := t.TempDir()
 	cfg := makeRestConfig("http://localhost:0", tmpDir)
-	// makeRestConfig uses Name="test", Path="ticker" — they differ
+	// Two endpoints on the same path must still get a handler each.
+	second := cfg.Endpoints[0]
+	second.Name = "test_alt"
+	cfg.Endpoints = append(cfg.Endpoints, second)
+
 	c, err := NewRestCollector(cfg, tmpDir)
 	if err != nil {
 		t.Fatalf("failed to create collector: %v", err)
 	}
-	if _, ok := c.handlers["ticker"]; !ok {
-		t.Error("expected handler keyed by path 'ticker', not found")
+	if len(c.handlers) != 2 {
+		t.Fatalf("expected 2 handlers, got %d", len(c.handlers))
 	}
-	if _, ok := c.handlers["test"]; ok {
-		t.Error("expected no handler keyed by name 'test'")
+	for _, name := range []string{"test", "test_alt"} {
+		if _, ok := c.handlers[name]; !ok {
+			t.Errorf("expected handler keyed by name %q, not found", name)
+		}
 	}
 }
 
@@ -349,9 +355,10 @@ func TestRestCollector_MaxPollDuration(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to create collector: %v", err)
 	}
-	// maxPollDuration = 2^0 + 2^1 + 2^2 = 1 + 2 + 4 = 7.0
-	if c.maxPollDuration != 7.0 {
-		t.Errorf("expected maxPollDuration 7.0, got %f", c.maxPollDuration)
+	// 4 attempts x 5 s timeout + 3 retry waits at the 300 s Retry-After cap
+	// (larger than the 1, 2 and 4 s backoffs) = 20 + 900 = 920.
+	if c.maxPollDuration != 920.0 {
+		t.Errorf("expected maxPollDuration 920.0, got %f", c.maxPollDuration)
 	}
 }
 

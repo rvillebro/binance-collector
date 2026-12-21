@@ -3,6 +3,8 @@ package collector
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -18,14 +20,26 @@ import (
 	"github.com/rvillebro/binance-collector/apps/binance-collector-go/internal/notifier"
 )
 
+const (
+	// maxResponseBytes bounds one REST response; a larger body is dropped, not cut off.
+	maxResponseBytes = 10 * 1024 * 1024
+	// defaultRetryAfter is the wait after a 429 without a usable Retry-After header.
+	defaultRetryAfter = 60.0
+	// maxRetryAfter caps a Retry-After wait so the health check can bound how long one poll may take.
+	maxRetryAfter = 300.0
+)
+
+// errResponseTooLarge marks a 2xx body over maxResponseBytes; retrying would not help.
+var errResponseTooLarge = errors.New("response body too large")
+
 // RestCollector implements the Collector interface for REST polling.
 type RestCollector struct {
 	cfg      *config.RestCollectorConfig
-	handlers map[string]*filehandler.DatetimeFileHandler // keyed by ep.Path
+	handlers map[string]*filehandler.DatetimeFileHandler // keyed by ep.Name
 	notifier *notifier.Notifier
 	client   *http.Client
 
-	maxPollDuration float64 // sum of exponential backoff delays across all retry attempts
+	maxPollDuration float64 // worst-case seconds for one doPoll call; see worstCasePollDuration
 
 	mu              sync.Mutex
 	lastPollTimes   map[string]time.Time // keyed by ep.Name
@@ -47,20 +61,15 @@ func NewRestCollector(cfg *config.RestCollectorConfig, outDir string) (*RestColl
 		if err != nil {
 			return nil, fmt.Errorf("failed to create file handler for %s: %w", ep.Name, err)
 		}
-		handlers[ep.Path] = h
-	}
-
-	var maxPollDuration float64
-	for i := 0; i < cfg.MaxRetries; i++ {
-		maxPollDuration += math.Pow(float64(cfg.ExponentialBase), float64(i))
+		handlers[ep.Name] = h
 	}
 
 	timeout := time.Duration(cfg.Timeout * float64(time.Second))
 
 	return &RestCollector{
-		cfg:             cfg,
-		handlers:        handlers,
-		notifier:        n,
+		cfg:      cfg,
+		handlers: handlers,
+		notifier: n,
 		client: &http.Client{
 			Timeout: timeout,
 			Transport: &http.Transport{
@@ -71,18 +80,42 @@ func NewRestCollector(cfg *config.RestCollectorConfig, outDir string) (*RestColl
 				IdleConnTimeout:     90 * time.Second,
 			},
 		},
-		maxPollDuration: maxPollDuration,
+		maxPollDuration: worstCasePollDuration(cfg),
 		lastPollTimes:   make(map[string]time.Time, len(cfg.Endpoints)),
 		activeEndpoints: make(map[string]bool, len(cfg.Endpoints)),
 		stats:           Stats{StartTime: time.Now()},
 	}, nil
 }
 
-// Run starts the REST collector.
-func (c *RestCollector) Run(ctx context.Context) error {
+// worstCasePollDuration is the longest one doPoll call can take in seconds: every
+// attempt times out, and every retry waits its longest (the larger of the exponential
+// backoff and the capped Retry-After).
+func worstCasePollDuration(cfg *config.RestCollectorConfig) float64 {
+	total := float64(cfg.MaxRetries+1) * cfg.Timeout
+	for i := 0; i < cfg.MaxRetries; i++ {
+		total += math.Max(math.Pow(float64(cfg.ExponentialBase), float64(i)), maxRetryAfter)
+	}
+	return total
+}
+
+// Run starts the REST collector. It returns nil once ctx is cancelled. If an endpoint
+// stops for any other reason, Run cancels the others and returns that endpoint's error,
+// so the process exits non-zero and systemd's Restart= can act.
+func (c *RestCollector) Run(parent context.Context) error {
 	defer c.closeHandlers()
 
-	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
+	if c.notifier.Enabled() {
+		_ = c.notifier.Ready()
+	}
+
+	var (
+		wg       sync.WaitGroup
+		errOnce  sync.Once
+		firstErr error
+	)
 
 	if interval, ok := watchdogInterval(); ok {
 		wg.Add(1)
@@ -96,14 +129,27 @@ func (c *RestCollector) Run(ctx context.Context) error {
 		wg.Add(1)
 		go func(ep config.RestEndpointConfig) {
 			defer wg.Done()
-			if err := c.pollEndpoint(ctx, ep); err != nil && err != context.Canceled {
-				log.Printf("Error polling endpoint %s: %v", ep.Name, err)
+			err := c.pollEndpoint(ctx, ep)
+			if parent.Err() != nil {
+				return // shutting down
 			}
+			if err == nil || errors.Is(err, context.Canceled) {
+				// Cancelled by another endpoint's failure, which is reported instead.
+				if ctx.Err() != nil {
+					return
+				}
+				err = fmt.Errorf("polling stopped unexpectedly")
+			}
+			errOnce.Do(func() {
+				firstErr = fmt.Errorf("endpoint %s: %w", ep.Name, err)
+				log.Printf("Error polling endpoint %s, stopping all endpoints: %v", ep.Name, err)
+				cancel()
+			})
 		}(ep)
 	}
 
 	wg.Wait()
-	return nil
+	return firstErr
 }
 
 func (c *RestCollector) pollEndpoint(ctx context.Context, ep config.RestEndpointConfig) error {
@@ -125,7 +171,7 @@ func (c *RestCollector) pollEndpoint(ctx context.Context, ep config.RestEndpoint
 	c.activeEndpoints[ep.Name] = true
 	c.mu.Unlock()
 
-	handler := c.handlers[ep.Path]
+	handler := c.handlers[ep.Name]
 	ticker := time.NewTicker(time.Duration(ep.PollingInterval * float64(time.Second)))
 	defer ticker.Stop()
 
@@ -155,7 +201,10 @@ func (c *RestCollector) pollEndpoint(ctx context.Context, ep config.RestEndpoint
 }
 
 // doPoll makes an HTTP GET request with retry logic matching Python's _poll_endpoint.
-// Returns (data, nil) on success, (nil, nil) on non-retryable failure, (nil, err) on ctx cancel.
+// Returns (data, nil) on success, (nil, nil) on a failed poll (retries exhausted or a
+// non-retryable response), and (nil, err) on ctx cancel or a request that cannot be built.
+// A connection error, a failed body read, a 5xx, a 429 or a 2xx body that is not valid
+// JSON is retried.
 func (c *RestCollector) doPoll(ctx context.Context, ep config.RestEndpointConfig) ([]byte, error) {
 	url := fmt.Sprintf("%s/%s", c.cfg.BaseURL, ep.Path)
 
@@ -176,24 +225,22 @@ func (c *RestCollector) doPoll(ctx context.Context, ep config.RestEndpointConfig
 		} else {
 			switch {
 			case resp.StatusCode >= 200 && resp.StatusCode < 300:
-				data, readErr := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
+				data, readErr := readJSONBody(resp.Body)
 				_ = resp.Body.Close()
-				if readErr != nil {
-					return nil, fmt.Errorf("reading response for %s: %w", ep.Name, readErr)
+				if errors.Is(readErr, errResponseTooLarge) {
+					log.Printf("Dropping response for endpoint %s: %v", ep.Name, readErr)
+					return nil, nil // the same request would be too large again
 				}
-				if len(data) > 0 && data[len(data)-1] != '\n' {
-					data = append(data, '\n')
+				if readErr == nil {
+					return data, nil
 				}
-				return data, nil
+				delay = math.Pow(float64(c.cfg.ExponentialBase), float64(attempt))
+				log.Printf("Bad response body for endpoint %s (attempt %d/%d): %v",
+					ep.Name, attempt+1, c.cfg.MaxRetries+1, readErr)
 
 			case resp.StatusCode == 429:
 				_ = resp.Body.Close()
-				retryAfterStr := resp.Header.Get("Retry-After")
-				retryAfter, err := strconv.Atoi(retryAfterStr)
-				if err != nil || retryAfterStr == "" {
-					retryAfter = 60
-				}
-				delay = float64(retryAfter)
+				delay = parseRetryAfter(resp.Header.Get("Retry-After"))
 				log.Printf("Rate limited for endpoint %s, waiting %.0fs", ep.Name, delay)
 
 			case resp.StatusCode >= 500 && resp.StatusCode < 600:
@@ -222,11 +269,41 @@ func (c *RestCollector) doPoll(ctx context.Context, ep config.RestEndpointConfig
 	return nil, nil // retries exhausted
 }
 
+// readJSONBody reads a 2xx body, newline-terminated for JSONL. It fails with
+// errResponseTooLarge past maxResponseBytes, and with another error if the read
+// breaks off or the body is not valid JSON.
+func readJSONBody(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("reading body: %w", err)
+	}
+	if len(data) > maxResponseBytes {
+		return nil, fmt.Errorf("%w: over %d bytes", errResponseTooLarge, maxResponseBytes)
+	}
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("body is not valid JSON (%d bytes)", len(data))
+	}
+	if data[len(data)-1] != '\n' {
+		data = append(data, '\n')
+	}
+	return data, nil
+}
+
+// parseRetryAfter returns the seconds to wait from a Retry-After header: defaultRetryAfter
+// if it is absent or not a number of seconds (e.g. an HTTP-date), capped at maxRetryAfter.
+func parseRetryAfter(header string) float64 {
+	secs, err := strconv.ParseFloat(header, 64)
+	if err != nil || math.IsNaN(secs) {
+		return defaultRetryAfter
+	}
+	return math.Min(math.Max(secs, 0), maxRetryAfter)
+}
+
+// runWatchdog sends watchdog heartbeats and health failures. READY=1 is sent by Run.
 func (c *RestCollector) runWatchdog(ctx context.Context, interval time.Duration) {
 	if !c.notifier.Enabled() {
 		return
 	}
-	_ = c.notifier.Ready()
 	_ = c.notifier.Notify()
 
 	ticker := time.NewTicker(interval / 2)
@@ -291,7 +368,7 @@ func (c *RestCollector) Stats() Stats {
 // staleThreshold returns the staleness duration after which an endpoint is
 // considered unhealthy. Before start_delay elapses (active=false) the window
 // is 2×start_delay+60s; once active it grows to 2×polling_interval+maxPollDuration+60s
-// to accommodate worst-case retry backoff.
+// to accommodate a worst-case poll (timeouts and retry waits).
 func staleThreshold(active bool, ep config.RestEndpointConfig, maxPollDuration float64) time.Duration {
 	var secs float64
 	if !active {

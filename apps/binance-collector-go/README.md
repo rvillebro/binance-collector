@@ -76,6 +76,10 @@ The application uses JSON configuration files. Note: `dt_format` uses Go referen
 
 `read_timeout` (seconds, default 300) is how long a connection may go without any frame, data or ping, before it is treated as dead and redialled. Binance pings every 20 s on spot and every 3 min on futures.
 
+A field left out of the config takes its default; a field that is set is used as given, so `"max_retries": 0` turns retries off. Durations and limits must be positive (`start_delay` and `max_retries` may be 0), `base_url` must be a `ws`/`wss` URL for streams and `http`/`https` for REST, and every `name` (and every `stream`) must be unique. A config that breaks a rule is rejected at startup.
+
+If collection stops for any reason other than a shutdown signal, the process exits with code 1 so systemd's `Restart=` can restart it.
+
 ## Development
 
 Run tests, formatting, and linting via the Makefile (`make test`, `make format`, `make lint`) — see the AGENTS.md in this directory.

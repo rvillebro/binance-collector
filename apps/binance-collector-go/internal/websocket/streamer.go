@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
@@ -90,9 +91,17 @@ func (s *Streamer) Messages() <-chan Message {
 	return s.msgChan
 }
 
-// Run starts the streamer and handles reconnection logic.
+// Run starts the streamer and handles reconnection logic. It returns ctx.Err()
+// when ctx is cancelled, nil after Stop, and an error straight away if the
+// base URL cannot be used.
 func (s *Streamer) Run(ctx context.Context) error {
 	defer close(s.msgChan)
+
+	// Check the URL up front: a connection goroutine that fails on it would
+	// otherwise log once and leave the streamer idle until the next refresh.
+	if _, err := s.streamURL(); err != nil {
+		return err
+	}
 
 	// Start the initial connection
 	connCtx, connCancel := context.WithCancel(ctx)
@@ -152,13 +161,22 @@ func (s *Streamer) Run(ctx context.Context) error {
 	}
 }
 
-func (s *Streamer) handleConnection(ctx context.Context) error {
+// streamURL builds the combined-stream URL from the base URL.
+func (s *Streamer) streamURL() (*url.URL, error) {
 	u, err := url.Parse(s.baseURL)
 	if err != nil {
-		return err
+		return nil, fmt.Errorf("invalid base URL %q: %w", s.baseURL, err)
 	}
 	u.Path = "/stream"
 	u.RawQuery = "streams=" + strings.Join(s.streams, "/")
+	return u, nil
+}
+
+func (s *Streamer) handleConnection(ctx context.Context) error {
+	u, err := s.streamURL()
+	if err != nil {
+		return err
+	}
 
 	backoff := 1 * time.Second
 	maxBackoff := 5 * time.Minute

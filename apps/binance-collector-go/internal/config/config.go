@@ -3,7 +3,10 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -75,50 +78,95 @@ const (
 	DefaultRestDTTimezone             = "UTC"
 )
 
+// UnmarshalJSON decodes a stream entry on top of the defaults, so a field that is
+// left out takes its default while an explicit value, including 0, is kept.
+func (s *StreamConfig) UnmarshalJSON(data []byte) error {
+	type plain StreamConfig
+	p := plain{
+		StaleTimeout: DefaultStreamStaleTimeout,
+		FilePattern:  DefaultStreamFilePattern,
+		DTFormat:     DefaultStreamDTFormat,
+		DTTimezone:   DefaultStreamDTTimezone,
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*s = StreamConfig(p)
+	return nil
+}
+
+// UnmarshalJSON decodes an endpoint entry on top of the defaults, so a field that
+// is left out takes its default while an explicit value, including 0, is kept.
+func (e *RestEndpointConfig) UnmarshalJSON(data []byte) error {
+	type plain RestEndpointConfig
+	p := plain{
+		PollingInterval: DefaultRestPollingInterval,
+		FilePattern:     DefaultRestFilePattern,
+		DTFormat:        DefaultRestDTFormat,
+		DTTimezone:      DefaultRestDTTimezone,
+	}
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*e = RestEndpointConfig(p)
+	return nil
+}
+
 // LoadStreamConfig loads and validates the stream collector configuration from a JSON file.
+// Fields left out of the file take their defaults; explicit values are validated as given.
 func LoadStreamConfig(path string) (*StreamCollectorConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	var cfg StreamCollectorConfig
+	cfg := StreamCollectorConfig{
+		BaseURL:                DefaultStreamBaseURL,
+		RefreshInterval:        DefaultStreamRefreshInterval,
+		Timeout:                DefaultStreamTimeout,
+		ReadTimeout:            DefaultStreamReadTimeout,
+		ConnectionLimit:        DefaultStreamConnectionLimit,
+		ConnectionLimitPerHost: DefaultStreamConnectionLimitPerHost,
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = DefaultStreamBaseURL
+	if err := checkURL("base_url", cfg.BaseURL, "ws", "wss"); err != nil {
+		return nil, err
 	}
-	if cfg.RefreshInterval == 0 {
-		cfg.RefreshInterval = DefaultStreamRefreshInterval
-	}
-	if cfg.Timeout == 0 {
-		cfg.Timeout = DefaultStreamTimeout
-	}
-	if cfg.ReadTimeout == 0 {
-		cfg.ReadTimeout = DefaultStreamReadTimeout
-	}
-	if cfg.ReadTimeout < 0 {
-		return nil, fmt.Errorf("read_timeout must be positive, got %v", cfg.ReadTimeout)
-	}
-	if cfg.ConnectionLimit == 0 {
-		cfg.ConnectionLimit = DefaultStreamConnectionLimit
-	}
-	if cfg.ConnectionLimitPerHost == 0 {
-		cfg.ConnectionLimitPerHost = DefaultStreamConnectionLimitPerHost
+	for _, check := range []error{
+		checkDuration("refresh_interval", cfg.RefreshInterval),
+		checkDuration("timeout", cfg.Timeout),
+		checkDuration("read_timeout", cfg.ReadTimeout),
+		checkPositive("connection_limit", cfg.ConnectionLimit),
+		checkPositive("connection_limit_per_host", cfg.ConnectionLimitPerHost),
+	} {
+		if check != nil {
+			return nil, check
+		}
 	}
 	if len(cfg.Streams) == 0 {
 		return nil, fmt.Errorf("no streams configured")
 	}
 
+	names := make(map[string]bool, len(cfg.Streams))
+	keys := make(map[string]bool, len(cfg.Streams))
 	for i := range cfg.Streams {
 		s := &cfg.Streams[i]
 		if s.Name == "" || s.Stream == "" {
 			return nil, fmt.Errorf("stream at index %d missing name or stream path", i)
 		}
-		if s.StaleTimeout == 0 {
-			s.StaleTimeout = DefaultStreamStaleTimeout
+		if names[s.Name] {
+			return nil, fmt.Errorf("duplicate stream name %q", s.Name)
+		}
+		names[s.Name] = true
+		if keys[s.Stream] {
+			return nil, fmt.Errorf("duplicate stream %q", s.Stream)
+		}
+		keys[s.Stream] = true
+		if err := checkDuration(fmt.Sprintf("stale_timeout of stream %q", s.Name), s.StaleTimeout); err != nil {
+			return nil, err
 		}
 		if s.FilePattern == "" {
 			s.FilePattern = DefaultStreamFilePattern
@@ -138,46 +186,59 @@ func LoadStreamConfig(path string) (*StreamCollectorConfig, error) {
 }
 
 // LoadRestConfig loads and validates the REST collector configuration from a JSON file.
+// Fields left out of the file take their defaults; explicit values are validated as given,
+// so "max_retries": 0 turns retries off.
 func LoadRestConfig(path string) (*RestCollectorConfig, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read config file: %w", err)
 	}
 
-	var cfg RestCollectorConfig
+	cfg := RestCollectorConfig{
+		BaseURL:                DefaultRestBaseURL,
+		Timeout:                DefaultRestTimeout,
+		MaxRetries:             DefaultRestMaxRetries,
+		ExponentialBase:        DefaultRestExponentialBase,
+		ConnectionLimit:        DefaultRestConnectionLimit,
+		ConnectionLimitPerHost: DefaultRestConnectionLimitPerHost,
+	}
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = DefaultRestBaseURL
+	if err := checkURL("base_url", cfg.BaseURL, "http", "https"); err != nil {
+		return nil, err
 	}
-	if cfg.Timeout == 0 {
-		cfg.Timeout = DefaultRestTimeout
-	}
-	if cfg.MaxRetries == 0 {
-		cfg.MaxRetries = DefaultRestMaxRetries
-	}
-	if cfg.ExponentialBase == 0 {
-		cfg.ExponentialBase = DefaultRestExponentialBase
-	}
-	if cfg.ConnectionLimit == 0 {
-		cfg.ConnectionLimit = DefaultRestConnectionLimit
-	}
-	if cfg.ConnectionLimitPerHost == 0 {
-		cfg.ConnectionLimitPerHost = DefaultRestConnectionLimitPerHost
+	for _, check := range []error{
+		checkDuration("timeout", cfg.Timeout),
+		checkNonNegative("max_retries", cfg.MaxRetries),
+		checkPositive("exponential_base", cfg.ExponentialBase),
+		checkPositive("connection_limit", cfg.ConnectionLimit),
+		checkPositive("connection_limit_per_host", cfg.ConnectionLimitPerHost),
+	} {
+		if check != nil {
+			return nil, check
+		}
 	}
 	if len(cfg.Endpoints) == 0 {
 		return nil, fmt.Errorf("no endpoints configured")
 	}
 
+	names := make(map[string]bool, len(cfg.Endpoints))
 	for i := range cfg.Endpoints {
 		e := &cfg.Endpoints[i]
 		if e.Name == "" || e.Path == "" {
 			return nil, fmt.Errorf("endpoint at index %d missing name or path", i)
 		}
-		if e.PollingInterval == 0 {
-			e.PollingInterval = DefaultRestPollingInterval
+		if names[e.Name] {
+			return nil, fmt.Errorf("duplicate endpoint name %q", e.Name)
+		}
+		names[e.Name] = true
+		if err := checkDuration(fmt.Sprintf("polling_interval of endpoint %q", e.Name), e.PollingInterval); err != nil {
+			return nil, err
+		}
+		if e.StartDelay < 0 {
+			return nil, fmt.Errorf("start_delay of endpoint %q must not be negative, got %v", e.Name, e.StartDelay)
 		}
 		if e.FilePattern == "" {
 			e.FilePattern = DefaultRestFilePattern
@@ -194,4 +255,39 @@ func LoadRestConfig(path string) (*RestCollectorConfig, error) {
 	}
 
 	return &cfg, nil
+}
+
+// checkDuration rejects a seconds value that does not make a positive time.Duration.
+// Tiny values count as invalid too: time.NewTicker panics on a zero duration.
+func checkDuration(field string, seconds float64) error {
+	if time.Duration(seconds*float64(time.Second)) <= 0 {
+		return fmt.Errorf("%s must be a positive number of seconds, got %v", field, seconds)
+	}
+	return nil
+}
+
+func checkPositive(field string, v int) error {
+	if v <= 0 {
+		return fmt.Errorf("%s must be positive, got %d", field, v)
+	}
+	return nil
+}
+
+func checkNonNegative(field string, v int) error {
+	if v < 0 {
+		return fmt.Errorf("%s must not be negative, got %d", field, v)
+	}
+	return nil
+}
+
+// checkURL rejects a URL that does not parse or lacks one of the given schemes or a host.
+func checkURL(field, raw string, schemes ...string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s is not a valid URL: %w", field, err)
+	}
+	if !slices.Contains(schemes, u.Scheme) || u.Host == "" {
+		return fmt.Errorf("%s must be a %s URL with a host, got %q", field, strings.Join(schemes, " or "), raw)
+	}
+	return nil
 }
