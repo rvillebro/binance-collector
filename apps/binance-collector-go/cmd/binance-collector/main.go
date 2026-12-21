@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -91,13 +92,7 @@ func runRest(ctx context.Context, args []string) {
 	}
 
 	log.Printf("Starting REST collector with %d endpoints", len(cfg.Endpoints))
-	var wg sync.WaitGroup
-	startStatsReporter(ctx, c, &wg)
-
-	if err := c.Run(ctx); err != nil && err != context.Canceled {
-		log.Fatalf("Collector failed: %v", err)
-	}
-	wg.Wait()
+	runCollector(ctx, c)
 	log.Println("REST collector stopped gracefully")
 	printFinalStats(c)
 }
@@ -123,15 +118,26 @@ func runStream(ctx context.Context, args []string) {
 	}
 
 	log.Printf("Starting stream collector with %d streams", len(cfg.Streams))
+	runCollector(ctx, c)
+	log.Println("Stream collector stopped gracefully")
+	printFinalStats(c)
+}
+
+// runCollector runs c with a stats reporter beside it. A collector failure exits
+// the process with code 1, so systemd's Restart= can act.
+func runCollector(ctx context.Context, c collector.Collector) {
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+
 	var wg sync.WaitGroup
 	startStatsReporter(ctx, c, &wg)
 
-	if err := c.Run(ctx); err != nil && err != context.Canceled {
+	err := c.Run(ctx)
+	stop() // end the stats reporter even if Run returned without a shutdown request
+	wg.Wait()
+	if err != nil && !errors.Is(err, context.Canceled) {
 		log.Fatalf("Collector failed: %v", err)
 	}
-	wg.Wait()
-	log.Println("Stream collector stopped gracefully")
-	printFinalStats(c)
 }
 
 func startStatsReporter(ctx context.Context, c collector.Collector, wg *sync.WaitGroup) {

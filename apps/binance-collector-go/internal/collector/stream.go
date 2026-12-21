@@ -3,6 +3,7 @@ package collector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"path/filepath"
@@ -66,11 +67,20 @@ func NewStreamCollector(cfg *config.StreamCollectorConfig, outDir string) (*Stre
 	}, nil
 }
 
-// Run starts the stream collector.
+// Run starts the stream collector. It returns nil once ctx is cancelled and the
+// buffered messages are written. If the streamer stops for any other reason, Run
+// returns an error, so the process exits non-zero and systemd's Restart= can act.
 func (c *StreamCollector) Run(ctx context.Context) error {
 	defer c.closeHandlers()
 
-	var wg sync.WaitGroup
+	if c.notifier.Enabled() {
+		_ = c.notifier.Ready()
+	}
+
+	var (
+		wg        sync.WaitGroup
+		streamErr error
+	)
 
 	if interval, ok := watchdogInterval(); ok {
 		wg.Add(1)
@@ -83,9 +93,15 @@ func (c *StreamCollector) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := c.streamer.Run(ctx); err != nil && err != context.Canceled {
-			log.Printf("Streamer error: %v", err)
+		err := c.streamer.Run(ctx)
+		if ctx.Err() != nil {
+			return // shutting down
 		}
+		if err == nil {
+			err = errors.New("streamer stopped without a shutdown request")
+		}
+		log.Printf("Streamer error: %v", err)
+		streamErr = err // read only after wg.Wait
 	}()
 
 	wg.Add(1)
@@ -95,7 +111,7 @@ func (c *StreamCollector) Run(ctx context.Context) error {
 	}()
 
 	wg.Wait()
-	return nil
+	return streamErr
 }
 
 // processMessages writes messages until msgs is closed. It deliberately does
@@ -138,11 +154,11 @@ func (c *StreamCollector) processMessages(msgs <-chan websocket.Message) {
 	}
 }
 
+// runWatchdog sends watchdog heartbeats and health failures. READY=1 is sent by Run.
 func (c *StreamCollector) runWatchdog(ctx context.Context, interval time.Duration) {
 	if !c.notifier.Enabled() {
 		return
 	}
-	_ = c.notifier.Ready()
 	_ = c.notifier.Notify()
 
 	ticker := time.NewTicker(interval / 2)
