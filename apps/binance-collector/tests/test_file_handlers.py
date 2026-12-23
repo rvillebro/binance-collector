@@ -2,9 +2,10 @@ import gzip
 import os
 import shutil
 import tempfile
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 from binance_collector.file_handlers import (
     CompressedBytesTracker,
@@ -298,3 +299,41 @@ class TestDatetimeFileHandler:
             f"Session 2 tracked {tracked_bytes_session2}, but size increase was {size_increase}"
         )
         assert tracked_bytes_session2 < final_file_size, "Session 2 tracking should be less than total file size"
+
+
+class TestFlushing:
+    """Data must be readable from disk before the handler is closed, as after a crash."""
+
+    DT = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
+
+    @staticmethod
+    def _read_unclosed(path: Path) -> bytes:
+        return zlib.decompressobj(wbits=31).decompress(path.read_bytes())
+
+    def test_every_write_is_on_disk_by_default(self, tmp_path: Path) -> None:
+        handler = DatetimeFileHandler(str(tmp_path / "{dt}.jsonl.gz"))
+        file = tmp_path / "2024-01-15.jsonl.gz"
+
+        handler.write(self.DT, b"1\n")
+        assert self._read_unclosed(file) == b"1\n"
+        handler.write(self.DT, b"2\n")
+        assert self._read_unclosed(file) == b"1\n2\n"
+        handler.close()
+
+    def test_flushes_at_most_once_per_interval(self, tmp_path: Path) -> None:
+        handler = DatetimeFileHandler(str(tmp_path / "{dt}.jsonl.gz"), flush_interval=10)
+        file = tmp_path / "2024-01-15.jsonl.gz"
+
+        with patch("binance_collector.file_handlers.time.monotonic") as clock:
+            clock.return_value = 100.0
+            handler.write(self.DT, b"1\n")
+            clock.return_value = 109.0
+            handler.write(self.DT, b"2\n")
+            assert self._read_unclosed(file) == b"1\n"
+            clock.return_value = 110.0
+            handler.write(self.DT, b"3\n")
+            assert self._read_unclosed(file) == b"1\n2\n3\n"
+
+        handler.close()
+        with gzip.open(file, "rb") as f:
+            assert f.read() == b"1\n2\n3\n"

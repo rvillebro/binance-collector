@@ -26,6 +26,8 @@ async def wait_with_timeout(fut: Awaitable[Any], timeout: float) -> bool:
     return True
 
 
+FLUSH_INTERVAL = 0.0  # flush every response: polls are infrequent, so it costs almost nothing
+
 DEFAULT_RETRY_AFTER = 60.0
 MAX_RETRY_AFTER = 300.0
 
@@ -77,7 +79,7 @@ class RestCollector(BaseCollector):
         self._active_endpoints: dict[str, bool] = {}
 
         for ep in self.endpoints:
-            self._register_file_handler(ep.name, ep.name, ep.file_pattern, ep.dt_format, ep.dt_timezone)
+            self._register_file_handler(ep.name, ep.name, ep.file_pattern, ep.dt_format, ep.dt_timezone, FLUSH_INTERVAL)
 
     def _worst_case_poll_duration(self) -> float:
         """Longest one _poll_endpoint call can take: every attempt times out and every retry waits its longest.
@@ -155,6 +157,7 @@ class RestCollector(BaseCollector):
             file_handler = self.file_handlers.get(endpoint.name)
             if not file_handler:
                 raise ValueError(f"No file handler found for endpoint '{endpoint.name}' ('{endpoint.path}')")
+            await asyncio.to_thread(file_handler.prepare, datetime.now(UTC))
             while not self._stop_event.is_set():
                 iter_start = time.monotonic()
                 response_data = await self._poll_endpoint(endpoint)

@@ -1,9 +1,11 @@
 import asyncio
+import gzip
 import json
 import pathlib
 import shutil
 import tempfile
 import time
+import zlib
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -265,7 +267,25 @@ class TestRestPolling:
         ]
         collector = RestCollector(endpoints=endpoints, out_dir=tmp_path)
 
-        assert set(collector.file_handlers) == {"depth_a", "depth_b"}
+        async def poll(endpoint: RestEndpointConfig) -> dict[str, str]:
+            if collector.items_processed == 1:  # the other endpoint has written; this is the last poll
+                await collector.stop()
+            return {"polled_by": endpoint.name}
+
+        with patch.object(collector, "_poll_endpoint", side_effect=poll):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        for name in ("depth_a", "depth_b"):
+            (file,) = (tmp_path / name).iterdir()
+            with gzip.open(file, "rt") as f:
+                assert [json.loads(line) for line in f] == [{"polled_by": name}]
+
+    def test_flush_intervals(self, tmp_path: pathlib.Path) -> None:
+        rest = RestCollector(endpoints=[RestEndpointConfig(name="a", path="a")], out_dir=tmp_path)
+        stream = StreamCollector(streams=[StreamConfig(name="b", stream="b")], out_dir=tmp_path)
+
+        assert rest.file_handlers["a"].flush_interval == 0
+        assert stream.file_handlers["b"].flush_interval == 10
 
 
 class TestEmptyAndDuplicateConfig:
@@ -353,3 +373,55 @@ class TestCancellation:
             with pytest.raises(asyncio.CancelledError):
                 await collecting
         assert collecting.cancelled()
+
+
+class _OneMessageStreamer(_EndingStreamer):
+    """Delivers one message, then stops the collector and ends."""
+
+    def __init__(self, collector: StreamCollector, message: dict[str, object]) -> None:
+        self.collector = collector
+        self.messages = [message]
+
+    async def __anext__(self) -> dict[str, object]:
+        if self.messages:
+            return self.messages.pop()
+        self.collector._stop_event.set()
+        raise StopAsyncIteration
+
+
+class TestRestartAfterCrash:
+    """Collectors must leave today's file readable when a killed run left it unfinished."""
+
+    @staticmethod
+    def _leave_unfinished(path: pathlib.Path) -> None:
+        path.parent.mkdir()
+        compressor = zlib.compressobj(wbits=31)
+        path.write_bytes(compressor.compress(b'{"run": 1}\n') + compressor.flush(zlib.Z_SYNC_FLUSH))
+
+    async def test_rest(self, tmp_path: pathlib.Path) -> None:
+        endpoint = RestEndpointConfig(name="depth", path="depth", dt_format="today")
+        file = tmp_path / "depth" / "today.jsonl.gz"
+        self._leave_unfinished(file)
+        collector = RestCollector(endpoints=[endpoint], out_dir=tmp_path)
+
+        async def poll(_: RestEndpointConfig) -> dict[str, int]:
+            await collector.stop()
+            return {"run": 2}
+
+        with patch.object(collector, "_poll_endpoint", side_effect=poll):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        assert gzip.decompress(file.read_bytes()) == b'{"run": 1}\n{"run": 2}\n'
+
+    async def test_stream(self, tmp_path: pathlib.Path) -> None:
+        file = tmp_path / "btc" / "today.jsonl.gz"
+        self._leave_unfinished(file)
+        collector = StreamCollector(
+            streams=[StreamConfig(name="btc", stream="btcusdt@depth", dt_format="today")], out_dir=tmp_path
+        )
+        streamer = _OneMessageStreamer(collector, {"stream": "btcusdt@depth", "data": {"E": 1}})
+
+        with patch.object(StreamCollector, "streamer", new=streamer):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        assert gzip.decompress(file.read_bytes()) == b'{"run": 1}\n{"E": 1}\n'

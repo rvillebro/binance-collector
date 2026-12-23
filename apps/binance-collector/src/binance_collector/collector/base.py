@@ -52,7 +52,13 @@ class BaseCollector(ABC):
         return sum(handler.total_bytes_written for handler in self.file_handlers.values())
 
     def _register_file_handler(
-        self, key: str, name: str, file_pattern: str, dt_format: str, dt_timezone: tzinfo
+        self,
+        key: str,
+        name: str,
+        file_pattern: str,
+        dt_format: str,
+        dt_timezone: tzinfo,
+        flush_interval: float,
     ) -> None:
         """Create a DatetimeFileHandler and register it under key in file_handlers."""
         formatted_file_pattern = file_pattern.format(name=name, dt="{dt}")
@@ -61,6 +67,7 @@ class BaseCollector(ABC):
             filepath_pattern=str(filepath_pattern),
             dt_format=dt_format,
             dt_timezone=dt_timezone,
+            flush_interval=flush_interval,
         )
 
     def _close_handlers(self) -> None:
