@@ -13,6 +13,9 @@ __all__ = ["StreamCollector", "StreamConfig"]
 
 logger = logging.getLogger(__name__)
 
+# Seconds between flushes. On @depth streams 10 s adds about 1% to total file size; every message adds about 10%.
+FLUSH_INTERVAL = 10.0
+
 
 class StreamCollector(BaseCollector):
     """Handles data collection from multiple streams and writing to separate files."""
@@ -43,7 +46,9 @@ class StreamCollector(BaseCollector):
         self._streamer: BinanceWebsocketStreamer | None = None
 
         for cfg in self.streams:
-            self._register_file_handler(cfg.stream, cfg.name, cfg.file_pattern, cfg.dt_format, cfg.dt_timezone)
+            self._register_file_handler(
+                cfg.stream, cfg.name, cfg.file_pattern, cfg.dt_format, cfg.dt_timezone, FLUSH_INTERVAL
+            )
             self._stale_timeouts[cfg.stream] = cfg.stale_timeout
 
     @property

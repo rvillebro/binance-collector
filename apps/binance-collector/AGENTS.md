@@ -31,6 +31,7 @@ binance-collector rest <config_path>
 - **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + worst-case poll + 60 s`, where the worst-case poll is every attempt timing out plus the longest retry waits (`Retry-After` is capped at 300 s for this). Use the `sd-notify` package for all systemd communication.
 - **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`, including any retry wait. A second signal cancels `collect()` (the run fails with exit 1); after that, signals get their default handling.
 - **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`, and re-raise `asyncio.CancelledError` after cleanup.
+- **Flushing**: `DatetimeFileHandler` flushes on write, at most once per `flush_interval`: every response for REST, every 10 s for streams (`FLUSH_INTERVAL` in each collector). This bounds what a crash loses; flushing streams on every message would noticeably hurt compression.
 - **File format**: Always JSONL + Gzip. Do not change the naming convention without a migration plan for existing data.
 
 ## Constraints

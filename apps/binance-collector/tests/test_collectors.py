@@ -1,4 +1,5 @@
 import asyncio
+import gzip
 import json
 import pathlib
 import shutil
@@ -265,7 +266,25 @@ class TestRestPolling:
         ]
         collector = RestCollector(endpoints=endpoints, out_dir=tmp_path)
 
-        assert set(collector.file_handlers) == {"depth_a", "depth_b"}
+        async def poll(endpoint: RestEndpointConfig) -> dict[str, str]:
+            if collector.items_processed == 1:  # the other endpoint has written; this is the last poll
+                await collector.stop()
+            return {"polled_by": endpoint.name}
+
+        with patch.object(collector, "_poll_endpoint", side_effect=poll):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        for name in ("depth_a", "depth_b"):
+            (file,) = (tmp_path / name).iterdir()
+            with gzip.open(file, "rt") as f:
+                assert [json.loads(line) for line in f] == [{"polled_by": name}]
+
+    def test_flush_intervals(self, tmp_path: pathlib.Path) -> None:
+        rest = RestCollector(endpoints=[RestEndpointConfig(name="a", path="a")], out_dir=tmp_path)
+        stream = StreamCollector(streams=[StreamConfig(name="b", stream="b")], out_dir=tmp_path)
+
+        assert rest.file_handlers["a"].flush_interval == 0
+        assert stream.file_handlers["b"].flush_interval == 10
 
 
 class TestEmptyAndDuplicateConfig:

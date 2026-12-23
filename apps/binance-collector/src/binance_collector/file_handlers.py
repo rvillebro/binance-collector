@@ -1,5 +1,6 @@
 import gzip
 import pathlib
+import time
 from datetime import UTC, datetime, tzinfo
 from typing import IO, Any
 
@@ -39,6 +40,11 @@ class DatetimeFileHandler:
 
     Tracks total bytes written to disk across all files during the session,
     including gzip headers, compressed data, and trailers.
+
+    A write also flushes to the operating system if *flush_interval* seconds have passed since
+    the last flush (0 flushes every write), so a killed process loses little data. Each flush
+    makes the file slightly larger. There is no timer: data written since the last flush waits
+    for the next write or for close().
     """
 
     def __init__(
@@ -46,10 +52,13 @@ class DatetimeFileHandler:
         filepath_pattern: str,
         dt_format: str = "%Y-%m-%d",
         dt_timezone: tzinfo = UTC,
+        flush_interval: float = 0.0,
     ):
         self.filepath_pattern = filepath_pattern
         self.dt_format = dt_format
         self.dt_timezone = dt_timezone
+        self.flush_interval = flush_interval
+        self._last_flush = float("-inf")
 
         self._handle: gzip.GzipFile | None = None
         self._tracker: CompressedBytesTracker | None = None
@@ -76,6 +85,10 @@ class DatetimeFileHandler:
             self._current_filepath = filepath
         if self._handle:
             self._handle.write(data)
+            now = time.monotonic()
+            if now - self._last_flush >= self.flush_interval:
+                self._handle.flush()
+                self._last_flush = now
 
     def close(self) -> None:
         if self._handle:
