@@ -96,6 +96,11 @@ class StreamCollector(BaseCollector):
         """
         try:
             async with self.streamer:
+                # The streamer queues messages meanwhile, so a slow repair loses nothing.
+                for handler in self.file_handlers.values():
+                    if self._stop_event.is_set():
+                        break
+                    await asyncio.to_thread(handler.prepare, datetime.now(UTC))
                 async for msg in self.streamer:
                     if self._stop_event.is_set():
                         break

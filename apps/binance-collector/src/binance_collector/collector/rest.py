@@ -157,6 +157,7 @@ class RestCollector(BaseCollector):
             file_handler = self.file_handlers.get(endpoint.name)
             if not file_handler:
                 raise ValueError(f"No file handler found for endpoint '{endpoint.name}' ('{endpoint.path}')")
+            await asyncio.to_thread(file_handler.prepare, datetime.now(UTC))
             while not self._stop_event.is_set():
                 iter_start = time.monotonic()
                 response_data = await self._poll_endpoint(endpoint)
