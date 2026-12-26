@@ -1,4 +1,4 @@
-# Binance Data Collector (Python)
+# Binance Data Collector
 
 A high-performance Python service for collecting market data from the Binance API as it is published. It does not backfill history. This service is built with `asyncio` and `aiohttp` for efficient I/O and features a rich terminal interface.
 
@@ -54,7 +54,7 @@ Pass the output directory via `--out-dir` (defaults to the current working direc
 
 A config must list at least one stream (or endpoint, for REST). Every `name` must be unique, and so must every `stream`: a config that breaks either rule is rejected at startup.
 
-Stream messages without an `E` (event time) field are skipped with a warning. Spot partial-depth streams such as `ethusdt@depth20@100ms` have no `E`, so nothing is written for them ([#7](https://github.com/rvillebro/binance-collector/issues/7), A1).
+Stream messages without an `E` (event time) field are skipped with a warning. Spot partial-depth streams such as `ethusdt@depth20@100ms` have no `E`, so nothing is written for them ([#7](https://github.com/rvillebro/binance-collector/issues/7)).
 
 ### REST Config (`rest_config.json`)
 

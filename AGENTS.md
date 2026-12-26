@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Long-running services that collect real-time market data from Binance WebSocket streams and REST APIs and write it to gzip-compressed JSONL files. There are two implementations, meant to be interchangeable: a Go one (high performance, low resource) and a Python one. They still differ in places; [#7](https://github.com/rvillebro/binance-collector/issues/7) lists the known differences.
+A long-running Python service that collects real-time market data from Binance WebSocket streams and REST APIs and writes it to gzip-compressed JSONL files. [#7](https://github.com/rvillebro/binance-collector/issues/7) lists the known gaps to close before it is production-ready.
 
 The collected data feeds the [cryptic](https://github.com/rvillebro/cryptic) trading-bot project, which this repository was split out of.
 
@@ -11,8 +11,7 @@ The collected data feeds the [cryptic](https://github.com/rvillebro/cryptic) tra
 ```
 binance-collector/
 ├── apps/
-│   ├── binance-collector/      # Python data collection service (uv workspace member)
-│   └── binance-collector-go/   # Go data collection service (own go.mod + Makefile; excluded from the workspace)
+│   └── binance-collector/      # Data collection service
 ├── packages/
 │   ├── binance-core/           # Python Binance WebSocket utilities
 │   └── sd-notify/              # Python systemd sd_notify integration
@@ -23,13 +22,13 @@ binance-collector/
 └── pyproject.toml              # uv workspace root: shared dev deps + ruff/ty/pytest config
 ```
 
-`apps/` holds runnable apps in any language; `packages/` holds Python libraries. Every Python directory is a uv workspace member named after its distribution. Each app and package has its own AGENTS.md with component-specific instructions.
+`apps/` holds runnable apps; `packages/` holds libraries. Every Python directory is a uv workspace member named after its distribution. Each app and package has its own AGENTS.md with component-specific instructions.
 
 ## Development Environment
 
 Assume the Nix dev environment is active (`nix develop` or direnv).
 
-The Python components form a single **uv workspace**: one `uv.lock`, one shared `.venv`, all members resolved together. After changing dependencies, run `uv sync --all-packages` from the root.
+The apps and packages form a single **uv workspace**: one `uv.lock`, one shared `.venv`, all members resolved together. After changing dependencies, run `uv sync --all-packages` from the root.
 
 Workspace conventions:
 
@@ -47,8 +46,6 @@ uv run ruff check --fix . # lint
 uv run ruff format .      # format
 ```
 
-The Go app is not part of the workspace; use its `make` targets (see its AGENTS.md).
-
 ## Pre-commit Hooks
 
 **Always run pre-commit before committing:**
@@ -57,12 +54,11 @@ The Go app is not part of the workspace; use its `make` targets (see its AGENTS.
 pre-commit run --all-files
 ```
 
-Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+format, and ty type checking. They run no tests and no Go checks: for Go changes, also run `make format`, `make lint` and `make test` in `apps/binance-collector-go`.
+Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+format, and ty type checking. They run no tests: run `uv run pytest` too.
 
 ## Conventions
 
 - All Python packages use Ruff (lint + format) and ty for type checking.
-- The Go app uses `golangci-lint` and `go fmt`.
 - The on-disk file format (gzip JSONL, `{name}/{dt}` rotation) is consumed downstream: do not change it without a migration plan.
 - Update documentation when behavior or interfaces change.
 - Keep commit messages focused and descriptive.

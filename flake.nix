@@ -26,8 +26,6 @@
               pre-commit
               python3
               uv
-              go
-              golangci-lint
             ];
             LD_LIBRARY_PATH = "${pkgs.stdenv.cc.cc.lib}/lib";
             # Prevent the shell's python packages (e.g. pytest) from leaking

@@ -1,6 +1,6 @@
 # binance-core
 
-Shared Python library providing low-level Binance WebSocket streaming. Used by the Python collector (`apps/binance-collector`); the Go collector has its own implementation — treat its public API as stable.
+Shared Python library providing low-level Binance WebSocket streaming. Used by the collector (`apps/binance-collector`); treat its public API as stable.
 
 ## Architecture
 
@@ -11,7 +11,7 @@ Single key class: **`BinanceWebsocketStreamer`** in `src/binance_core/websocket.
 2. Wait up to 60 s for an overlap on every stream. If none comes, drop the new connection and try again.
 3. Switch to the new connection; close the old one.
 
-Duplicates are dropped by comparing each message with the last one on its stream (`_last_stream_data`). If one connection runs behind the other, its copies get through. [#7](https://github.com/rvillebro/binance-collector/issues/7) (A3–A6) lists the known gaps against the Go streamer.
+Duplicates are dropped by comparing each message with the last one on its stream (`_last_stream_data`). If one connection runs behind the other, its copies get through. [#7](https://github.com/rvillebro/binance-collector/issues/7) lists this and the other known gaps.
 
 **Async patterns:**
 - Strictly `asyncio`-based; use `aiohttp` for all networking.
