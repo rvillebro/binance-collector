@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-A long-running Python service that collects real-time market data from Binance WebSocket streams and REST APIs and writes it to gzip-compressed JSONL files. [#7](https://github.com/rvillebro/binance-collector/issues/7) lists the known gaps to close before it is production-ready.
+A long-running Python service that collects real-time market data from Binance WebSocket streams and REST APIs and writes it to gzip-compressed JSONL files. [#7](https://github.com/rvillebro/binance-collector/issues/7) tracks the work to make it production-ready.
 
 The collected data feeds the [cryptic](https://github.com/rvillebro/cryptic) trading-bot project, which this repository was split out of.
 
@@ -54,7 +54,7 @@ uv run ruff format .      # format
 pre-commit run --all-files
 ```
 
-Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+format, and ty type checking. They run no tests: run `uv run pytest` too.
+Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+format, and ty type checking. They run no tests: run `uv run pytest` too. CI (`.github/workflows/ci.yml`) runs both on every PR.
 
 ## Conventions
 

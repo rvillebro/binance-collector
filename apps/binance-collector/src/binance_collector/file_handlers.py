@@ -66,7 +66,7 @@ class DatetimeFileHandler:
 
     def _filepath(self, dt: datetime) -> pathlib.Path:
         dt_str = dt.astimezone(self.dt_timezone).strftime(self.dt_format)
-        return pathlib.Path(self.filepath_pattern.format(dt=dt_str))
+        return pathlib.Path(self.filepath_pattern.replace("{dt}", dt_str))
 
     def _open(self, filepath: pathlib.Path) -> None:
         if filepath in self._created:  # e.g. a late message just after midnight

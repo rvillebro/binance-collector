@@ -1,10 +1,12 @@
+import re
 from collections import Counter
 from collections.abc import Iterable
 from datetime import UTC, tzinfo
-from typing import Any, cast
+from typing import Annotated, Any
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 
 
 def _check_unique(field: str, values: Iterable[str]) -> None:
@@ -18,70 +20,89 @@ def _check_unique(field: str, values: Iterable[str]) -> None:
         raise ValueError(f"duplicate {field}: {', '.join(duplicates)}")
 
 
-class StreamConfig(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    name: str
-    stream: str
-    stale_timeout: float = 60.0
-    file_pattern: str = "{name}/{dt}.jsonl.gz"
-    dt_format: str = "%Y-%m-%d"
-    dt_timezone: tzinfo = Field(default_factory=lambda: UTC)
-
-    @field_validator("dt_timezone", mode="before")
-    @classmethod
-    def parse_timezone(cls, v: Any) -> tzinfo:
-        if isinstance(v, str):
-            return ZoneInfo(v)
-        return cast(tzinfo, v)
+def _check_name(name: str) -> str:
+    if name in {".", ".."} or re.search(r"[/\\{}]", name):
+        raise ValueError("must work as a file name: no '/', '\\', '{' or '}'")
+    return name
 
 
-class StreamCollectorConfig(BaseModel):
-    base_url: str = "wss://data-stream.binance.vision"
-    refresh_interval: float = 82800  # 23 hours
-    timeout: float = 30
-    connection_limit: int = 100
-    connection_limit_per_host: int = 30
-    streams: list[StreamConfig] = Field(min_length=1)
-
-    @field_validator("streams")
-    @classmethod
-    def check_unique_streams(cls, v: list[StreamConfig]) -> list[StreamConfig]:
-        _check_unique("stream name", (s.name for s in v))
-        _check_unique("stream", (s.stream for s in v))
-        return v
+def _check_file_pattern(pattern: str) -> str:
+    if "{name}" not in pattern:
+        raise ValueError("must contain {name}, or several streams or endpoints could write to the same file")
+    if re.search(r"[{}]", pattern.replace("{name}", "").replace("{dt}", "")):
+        raise ValueError("may only contain the placeholders {name} and {dt}")
+    return pattern
 
 
-class RestEndpointConfig(BaseModel):
-    model_config = ConfigDict(arbitrary_types_allowed=True)
-
-    name: str
-    path: str
-    start_delay: float = 0
-    polling_interval: float = 3600
-    file_pattern: str = "{name}/{dt}.jsonl.gz"
-    dt_format: str = "%Y-%m-%d"
-    dt_timezone: tzinfo = Field(default_factory=lambda: UTC)
-
-    @field_validator("dt_timezone", mode="before")
-    @classmethod
-    def parse_timezone(cls, v: Any) -> tzinfo:
-        if isinstance(v, str):
-            return ZoneInfo(v)
-        return cast(tzinfo, v)
+def _parse_timezone(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        return ZoneInfo(value)
+    except (KeyError, ValueError, OSError):  # an unknown zone is a KeyError, which pydantic would not report
+        raise ValueError(f"unknown time zone: {value}") from None
 
 
-class RestCollectorConfig(BaseModel):
-    base_url: str = "https://api.binance.com"
-    timeout: int = 30
-    max_retries: int = 3
-    exponential_base: int = 2
-    connection_limit: int = 100
-    connection_limit_per_host: int = 30
-    endpoints: list[RestEndpointConfig] = Field(min_length=1)
+def _check_url(*schemes: str) -> AfterValidator:
+    def check(url: str) -> str:
+        parts = urlsplit(url)
+        if parts.scheme not in schemes or not parts.hostname:
+            raise ValueError(f"must be a {' or '.join(schemes)} URL with a host")
+        return url.rstrip("/")
 
-    @field_validator("endpoints")
-    @classmethod
-    def check_unique_endpoints(cls, v: list[RestEndpointConfig]) -> list[RestEndpointConfig]:
-        _check_unique("endpoint name", (e.name for e in v))
-        return v
+    return AfterValidator(check)
+
+
+NonEmpty = Annotated[str, Field(min_length=1)]
+Seconds = Annotated[float, Field(gt=0, allow_inf_nan=False)]
+
+
+class _Config(BaseModel):
+    # Unknown fields are most likely typos, which would otherwise silently fall back to a default.
+    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+
+
+class _OutputConfig(_Config):
+    """What a stream and an endpoint have in common: which files its data goes to."""
+
+    name: Annotated[NonEmpty, AfterValidator(_check_name)]
+    file_pattern: Annotated[str, AfterValidator(_check_file_pattern)] = "{name}/{dt}.jsonl.gz"
+    dt_format: NonEmpty = "%Y-%m-%d"
+    dt_timezone: Annotated[tzinfo, BeforeValidator(_parse_timezone)] = UTC
+
+
+class StreamConfig(_OutputConfig):
+    stream: NonEmpty
+    stale_timeout: Seconds = 60.0
+
+
+def _check_streams(streams: list[StreamConfig]) -> list[StreamConfig]:
+    _check_unique("stream name", (s.name for s in streams))
+    _check_unique("stream", (s.stream for s in streams))
+    return streams
+
+
+class StreamCollectorConfig(_Config):
+    base_url: Annotated[str, _check_url("ws", "wss")] = "wss://data-stream.binance.vision"
+    refresh_interval: Seconds = 82800  # 23 hours
+    timeout: Seconds = 30
+    streams: Annotated[list[StreamConfig], Field(min_length=1), AfterValidator(_check_streams)]
+
+
+class RestEndpointConfig(_OutputConfig):
+    path: NonEmpty
+    start_delay: Annotated[float, Field(ge=0, allow_inf_nan=False)] = 0
+    polling_interval: Seconds = 3600
+
+
+def _check_endpoints(endpoints: list[RestEndpointConfig]) -> list[RestEndpointConfig]:
+    _check_unique("endpoint name", (e.name for e in endpoints))
+    return endpoints
+
+
+class RestCollectorConfig(_Config):
+    base_url: Annotated[str, _check_url("http", "https")] = "https://api.binance.com"
+    timeout: Seconds = 30
+    max_retries: Annotated[int, Field(ge=0)] = 3
+    exponential_base: Annotated[int, Field(ge=1)] = 2
+    endpoints: Annotated[list[RestEndpointConfig], Field(min_length=1), AfterValidator(_check_endpoints)]

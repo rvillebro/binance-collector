@@ -52,7 +52,7 @@ Example configs live in [`configs/`](./configs).
 
 Pass the output directory via `--out-dir` (defaults to the current working directory).
 
-A config must list at least one stream (or endpoint, for REST). Every `name` must be unique, and so must every `stream`: a config that breaks either rule is rejected at startup.
+A config is checked at startup, and the collector exits with code 1 if anything is wrong. It must list at least one stream (or endpoint, for REST). Every `name` must be unique, and so must every `stream`. Unknown fields are rejected, so a typo can't silently fall back to a default.
 
 A stream message goes in the file for its event time (`E`). Messages without one, such as those of `ethusdt@depth20@100ms`, go in the file for the time they were received.
 
@@ -77,6 +77,10 @@ A stream message goes in the file for its event time (`E`). Messages without one
 }
 ```
 
+### Rate limits
+
+When Binance answers with a 429 (too many requests) or 418 (banned), every endpoint pauses for as long as Binance asks. Then they resume 5 s apart. A pause doesn't count as stale, so the collector isn't restarted.
+
 ### Config fields
 
 Stream config:
@@ -86,17 +90,16 @@ Stream config:
 | `base_url` | `wss://data-stream.binance.vision` | WebSocket server |
 | `refresh_interval` | `82800` (23 h) | Seconds between handovers to a new connection; keep it under Binance's 24-hour limit |
 | `timeout` | `30` | Timeout in seconds for the HTTP session that opens the WebSocket |
-| `connection_limit`, `connection_limit_per_host` | `100`, `30` | Most connections open at once, in total and per host |
 | `streams` | required | The streams to collect |
 
 Each stream:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `name` | required | Unique name, used in the file path |
+| `name` | required | Unique name, used in the file path. No `/`, `\`, `{` or `}` |
 | `stream` | required | Binance stream, such as `btcusdt@aggTrade` |
 | `stale_timeout` | `60` | Seconds without new data before the collector stops with exit code 1. Raise it for quiet streams |
-| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
+| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory. Must contain `{name}` |
 | `dt_format` | `%Y-%m-%d` | Date format for `{dt}`; a new file starts when the formatted date changes |
 | `dt_timezone` | `UTC` | Time zone for `{dt}` |
 
@@ -107,19 +110,18 @@ REST config:
 | `base_url` | `https://api.binance.com` | REST server |
 | `timeout` | `30` | Seconds allowed per request |
 | `max_retries` | `3` | Retries after a failed request |
-| `exponential_base` | `2` | Retry *n* (from 0) waits this number to the power *n*, in seconds. After a 429, `Retry-After` is used instead |
-| `connection_limit`, `connection_limit_per_host` | `100`, `30` | Most connections open at once, in total and per host |
+| `exponential_base` | `2` | Retry *n* (from 0) waits this number to the power *n*, in seconds |
 | `endpoints` | required | The endpoints to poll |
 
 Each endpoint:
 
 | Field | Default | Meaning |
 |---|---|---|
-| `name` | required | Unique name, used in the file path |
+| `name` | required | Unique name, used in the file path. No `/`, `\`, `{` or `}` |
 | `path` | required | Path and query, such as `api/v3/ticker/24hr?symbol=BTCUSDT` |
 | `polling_interval` | `3600` | Seconds between polls |
 | `start_delay` | `0` | Seconds to wait before the first poll, to spread requests out |
-| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
+| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory. Must contain `{name}` |
 | `dt_format` | `%Y-%m-%d` | Date format for `{dt}`; a new file starts when the formatted date changes |
 | `dt_timezone` | `UTC` | Time zone for `{dt}` |
 

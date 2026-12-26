@@ -40,16 +40,12 @@ class StreamCollector(BaseCollector):
         base_url: str = StreamCollectorConfig.model_fields["base_url"].default,
         refresh_interval: float = StreamCollectorConfig.model_fields["refresh_interval"].default,
         timeout: float = StreamCollectorConfig.model_fields["timeout"].default,
-        connection_limit: int = StreamCollectorConfig.model_fields["connection_limit"].default,
-        connection_limit_per_host: int = StreamCollectorConfig.model_fields["connection_limit_per_host"].default,
     ):
         if not streams:
             raise ValueError("StreamCollector needs at least one stream")
         super().__init__(
             out_dir=out_dir,
             timeout=timeout,
-            connection_limit=connection_limit,
-            connection_limit_per_host=connection_limit_per_host,
         )
         self.streams = streams
         self.base_url = base_url

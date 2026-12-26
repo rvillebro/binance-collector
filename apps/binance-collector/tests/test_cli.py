@@ -169,10 +169,10 @@ def test_collector_failure_exits_with_code_1(run: AsyncMock, valid_rest_config: 
 @patch("binance_collector.cli.run", new_callable=AsyncMock)
 def test_names_are_escaped_for_the_banner(run: AsyncMock, tmp_path: pathlib.Path) -> None:
     config = tmp_path / "rest.json"
-    config.write_text(json.dumps({"endpoints": [{"name": "depth[/v3]", "path": "depth", "polling_interval": 60}]}))
+    config.write_text(json.dumps({"endpoints": [{"name": "[red]depth", "path": "depth", "polling_interval": 60}]}))
 
     result = runner.invoke(app, ["rest", str(config), "--out-dir", str(tmp_path)])
 
     assert result.exit_code == 0
     _collector, profile, _out_dir = _run_args(run)
-    assert profile.item_lines == [r"[cyan]depth\[/v3][/cyan] (60.0s)"]
+    assert profile.item_lines == [r"[cyan]\[red]depth[/cyan] (60.0s)"]
