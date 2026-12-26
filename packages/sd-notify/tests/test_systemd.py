@@ -1,5 +1,5 @@
-from collections.abc import Callable
-from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from sd_notify import AsyncWatchdog, SystemdManager
@@ -46,24 +46,20 @@ class TestAsyncWatchdog:
     def notifier(self) -> SystemdManager:
         return SystemdManager()
 
-    @pytest.fixture
-    def health_check(self) -> Callable[[], bool]:
-        return lambda: True
-
-    async def test_start_no_env(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
-        watchdog = AsyncWatchdog(notifier, health_check)
+    async def test_start_no_env(self, notifier: SystemdManager) -> None:
+        watchdog = AsyncWatchdog(notifier)
         with patch("os.getenv", return_value=None):
             await watchdog.start()
         assert watchdog._task is None
 
-    async def test_start_invalid_env(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
-        watchdog = AsyncWatchdog(notifier, health_check)
+    async def test_start_invalid_env(self, notifier: SystemdManager) -> None:
+        watchdog = AsyncWatchdog(notifier)
         with patch("os.getenv", return_value="not_a_number"):
             await watchdog.start()
         assert watchdog._task is None
 
-    async def test_start_creates_task(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
-        watchdog = AsyncWatchdog(notifier, health_check)
+    async def test_start_creates_task(self, notifier: SystemdManager) -> None:
+        watchdog = AsyncWatchdog(notifier)
         with (
             patch("os.getenv", return_value="10000000"),
             patch.object(watchdog, "_run", return_value=AsyncMock()),
@@ -73,8 +69,8 @@ class TestAsyncWatchdog:
             assert not watchdog._task.done()
             watchdog._task.cancel()
 
-    async def test_stop_cancels_task(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
-        watchdog = AsyncWatchdog(notifier, health_check)
+    async def test_stop_cancels_task(self, notifier: SystemdManager) -> None:
+        watchdog = AsyncWatchdog(notifier)
         with (
             patch("os.getenv", return_value="10000000"),
             patch.object(watchdog, "_run", return_value=AsyncMock()),
@@ -86,16 +82,16 @@ class TestAsyncWatchdog:
             assert watchdog._task is None
             assert watchdog._stop_event.is_set()
 
-    async def test_stop_idempotent(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
-        watchdog = AsyncWatchdog(notifier, health_check)
+    async def test_stop_idempotent(self, notifier: SystemdManager) -> None:
+        watchdog = AsyncWatchdog(notifier)
         await watchdog.stop()
         await watchdog.stop()
         assert watchdog._stop_event.is_set()
 
-    async def test_start_sends_ready(self, health_check: Callable[[], bool]) -> None:
+    async def test_start_sends_ready(self) -> None:
         mock_sock = MagicMock()
         notifier = SystemdManager(sock=mock_sock, addr="/run/systemd/notify")
-        watchdog = AsyncWatchdog(notifier, health_check)
+        watchdog = AsyncWatchdog(notifier)
         with (
             patch("os.getenv", return_value="10000000"),
             patch.object(watchdog, "_run", return_value=AsyncMock()),
@@ -104,3 +100,12 @@ class TestAsyncWatchdog:
             mock_sock.sendto.assert_any_call(b"READY=1\n", "/run/systemd/notify")
             assert watchdog._task is not None
             watchdog._task.cancel()
+
+    async def test_pings_until_stopped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("WATCHDOG_USEC", "2000000")
+        mock_sock = MagicMock()
+        watchdog = AsyncWatchdog(SystemdManager(sock=mock_sock, addr="/run/systemd/notify"))
+        await watchdog.start()
+        await asyncio.sleep(1.1)
+        await watchdog.stop()
+        assert mock_sock.sendto.call_args_list[1:] == [call(b"WATCHDOG=1\n", "/run/systemd/notify")] * 2

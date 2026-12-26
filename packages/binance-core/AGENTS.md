@@ -6,16 +6,15 @@ Shared Python library providing low-level Binance WebSocket streaming. Used by t
 
 Single key class: **`BinanceWebsocketStreamer`** in `src/binance_core/websocket.py`.
 
-**Handover (every 23 hours, before Binance's 24-hour limit):**
-1. Start a new connection while the old one keeps serving.
-2. Wait up to 60 s for an overlap on every stream. If none comes, drop the new connection and try again.
-3. Switch to the new connection; close the old one.
+**Connection:** `_stay_connected()` is one connection that redials until cancelled: at once if it had been stable, otherwise with backoff. A ping every 30 s without data (`HEARTBEAT`) finds connections that broke silently.
 
-Duplicates are dropped by comparing each message with the last one on its stream (`_last_stream_data`). If one connection runs behind the other, its copies get through. [#7](https://github.com/rvillebro/binance-collector/issues/7) lists this and the other known gaps.
+**Handover (every 23 hours, before Binance's 24-hour limit):** `_run()` starts a second `_stay_connected()` task and cancels the old one after an overlap on every stream, or after 10 s once the new one is connected. Why: [ADR-0002](../../docs/adr/0002-overlap-connections-during-handover.md).
 
-**Async patterns:**
-- Strictly `asyncio`-based; use `aiohttp` for all networking.
-- Use `asyncio.Queue` to pass data between internal tasks.
+**Duplicates:** `_identity()` decides what makes two messages the same. Don't compare the text of messages that have IDs: `E` can differ between Binance's servers. Messages without IDs must be compared by full text, or repeated klines would count as duplicates and the stream would look stale.
+
+**Failures:** anything other than a network error fails the streamer, and iteration ends. So does a consumer `MAX_QUEUE` messages behind.
+
+**Tests:** run against `FakeBinance`, a local WebSocket server, not mocks.
 
 ## Constraints
 

@@ -8,7 +8,7 @@ A high-performance Python service for collecting market data from the Binance AP
 -   **Robust Streaming**: Automatically manages WebSocket connections using `binance-core`, including a handover to a new connection every 23 hours, before Binance's 24-hour limit.
 -   **Efficient Storage**: Saves data in gzip-compressed JSONL files, organized by stream/endpoint and date.
 -   **Graceful Shutdown**: Properly handles termination signals (SIGINT, SIGTERM) to ensure all data is flushed and connections are closed cleanly. A second signal forces the shutdown if the clean one hangs.
--   **Health Monitoring**: Integrated systemd watchdog support and health checks for both stream and REST collectors.
+-   **Health Monitoring**: Stops with an error when a stream or endpoint goes too long without new data, so systemd can restart it. Supports the systemd watchdog.
 -   **Modern UI**: Rich terminal interface with live status and end-of-run statistics.
 
 ## CLI Usage
@@ -54,7 +54,7 @@ Pass the output directory via `--out-dir` (defaults to the current working direc
 
 A config must list at least one stream (or endpoint, for REST). Every `name` must be unique, and so must every `stream`: a config that breaks either rule is rejected at startup.
 
-Stream messages without an `E` (event time) field are skipped with a warning. Spot partial-depth streams such as `ethusdt@depth20@100ms` have no `E`, so nothing is written for them ([#7](https://github.com/rvillebro/binance-collector/issues/7)).
+A stream message goes in the file for its event time (`E`). Messages without one, such as those of `ethusdt@depth20@100ms`, go in the file for the time they were received.
 
 ### REST Config (`rest_config.json`)
 
@@ -95,7 +95,7 @@ Each stream:
 |---|---|---|
 | `name` | required | Unique name, used in the file path |
 | `stream` | required | Binance stream, such as `btcusdt@aggTrade` |
-| `stale_timeout` | `10` | Seconds without new data before the stream counts as unhealthy. Only used with the systemd watchdog; raise it for quiet streams |
+| `stale_timeout` | `60` | Seconds without new data before the collector stops with exit code 1. Raise it for quiet streams |
 | `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
 | `dt_format` | `%Y-%m-%d` | Date format for `{dt}`; a new file starts when the formatted date changes |
 | `dt_timezone` | `UTC` | Time zone for `{dt}` |
@@ -136,5 +136,7 @@ If the file for a date already exists, for example after a restart, the collecto
 
 - **Use one output directory per process.** Two collectors sharing one won't overwrite each other, but their data ends up mixed in parts of the same day.
 - **After a crash**, about the last 10 s of stream data may be missing, or more on a quiet stream. The file being written stays unfinished: its data is readable, but gzip tools report an unexpected end of file, and the last line may be cut off.
+- **If a stream or endpoint gets no new data for too long**, the collector stops with exit code 1. For streams, `stale_timeout` sets the limit. For REST it is twice the polling interval plus time for retries.
 - **If a write fails**, for example because the disk is full, the collector stops with exit code 1.
-- **Exit code 1** means collection stopped for a reason other than a shutdown signal. Set `Restart=on-failure` in the systemd unit to restart it.
+- **Exit code 1** means collection stopped for a reason other than a shutdown signal. Set `Restart=on-failure` in the systemd unit to restart it, and `RestartSec=10` or so: during a long outage it restarts again and again.
+- **`WatchdogSec=`** is optional. It lets systemd restart a collector that hangs.

@@ -1,7 +1,7 @@
 """Drive any collector as a long-running service.
 
 :func:`run` owns the whole service lifecycle shared by every collector: signal
-handling, the systemd watchdog, the live status line, and the startup banner and
+handling, health checks, the systemd watchdog, the live status line, and the startup banner and
 end summary. A CLI command only loads its config, builds its collector and
 describes it with a :class:`RunProfile`.
 """
@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 
 _SHUTDOWN_SIGNALS = (signal.SIGINT, signal.SIGABRT, signal.SIGTERM)
 _RULE = "━" * 68
+
+_HEALTH_CHECK_INTERVAL = 10.0
+# How long an unhealthy collector gets to write what it has and close its files.
+_UNHEALTHY_STOP_TIMEOUT = 30.0
 
 
 @dataclass(frozen=True)
@@ -85,13 +89,17 @@ async def run(
     the collection outright, and any later one gets the default signal handling
     (Ctrl+C raises KeyboardInterrupt, SIGTERM kills the process).
 
+    The collector's health is checked every 10 s. If it is unhealthy, it is stopped and
+    RuntimeError is raised, so the process fails and systemd can restart it.
+
     If ``collector.collect()`` raises, the watchdog is still stopped and the
     exception propagates to the caller. A forced shutdown raises RuntimeError.
     """
     systemd = SystemdManager()
-    watchdog = AsyncWatchdog(systemd, collector.health_check)
+    watchdog = AsyncWatchdog(systemd)
 
     start = time.monotonic()
+    unhealthy = False
     collection_task = asyncio.create_task(collector.collect())
     with _shutdown_on_signals(collector.stop, force=collection_task.cancel):
         await watchdog.start()
@@ -102,13 +110,24 @@ async def run(
                 console.print(_banner(profile, out_dir))
 
             status_ctx = console.status(profile.starting_status) if console else _SystemdStatus(systemd)
+            next_health_check = start + _HEALTH_CHECK_INTERVAL
             with status_ctx as status:
                 while not collection_task.done():
+                    if time.monotonic() >= next_health_check:
+                        next_health_check = time.monotonic() + _HEALTH_CHECK_INTERVAL
+                        if not collector.stopping and not collector.health_check():
+                            unhealthy = True
+                            await _stop_within(collector, collection_task, _UNHEALTHY_STOP_TIMEOUT)
+                            break
                     status.update(_status_line(profile, collector, time.monotonic() - start))
                     await asyncio.wait([collection_task], timeout=1)
         finally:
             await watchdog.stop()
 
+    if unhealthy:
+        if not collection_task.cancelled():
+            collection_task.result()  # a failure while stopping says more than being unhealthy
+        raise RuntimeError("Collection is unhealthy: no new data for too long, see the errors above")
     if collection_task.cancelled():
         raise RuntimeError("Collection was cancelled by a forced shutdown")
     collection_task.result()  # re-raise a collector failure; a failed run gets no summary
@@ -122,6 +141,17 @@ async def run(
             profile.noun,
             format_bytes(collector.total_bytes_written),
         )
+
+
+async def _stop_within(collector: BaseCollector, collection_task: asyncio.Task[None], timeout: float) -> None:
+    """Stop the collector, cancelling the collection if that takes longer than *timeout* seconds."""
+    logger.error("Collection is unhealthy, stopping")
+    await collector.stop()
+    await asyncio.wait([collection_task], timeout=timeout)
+    if not collection_task.done():
+        logger.error("Collection did not stop within %.0f s, cancelling it", timeout)
+        collection_task.cancel()
+        await asyncio.wait([collection_task])
 
 
 class _SystemdStatus(AbstractContextManager["_SystemdStatus"]):

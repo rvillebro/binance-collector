@@ -10,7 +10,7 @@ Provides systemd notification signals:
 - `READY=1` — service is up and ready. `AsyncWatchdog` sends it only when `WATCHDOG_USEC` is set; otherwise call `SystemdManager.notify_ready()` yourself
 - `STATUS=<message>` — human-readable status update
 - `WATCHDOG=1` — watchdog heartbeat
-- `WATCHDOG=trigger` — force a watchdog failure; sent when the health check fails
+- `WATCHDOG=trigger` — force a watchdog failure; never sent by `AsyncWatchdog`
 
 ## Constraints
 
