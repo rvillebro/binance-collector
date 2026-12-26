@@ -16,6 +16,6 @@ File size compared with no flushing, from one minute of 8 live `@depth` streams 
 ## Consequences
 
 - There is no timer: on a quiet stream, data written since the last flush waits for the next message or for close.
-- A write that is only buffered can't fail. Once stream health is judged by successful writes (#7), the first write after opening a file must always flush, or a full disk could look healthy.
+- A write that is only buffered can't fail, so the first write after opening a file always flushes. Otherwise a full disk would go unnoticed for up to 10 s.
 
 Sources: #8, #10.
