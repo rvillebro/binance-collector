@@ -51,10 +51,3 @@ Starts the internal message processing and WebSocket handling loops.
 
 #### `stop(self)`
 Signals the streamer to shut down gracefully.
-
-## Connection Management
-
-Binance WebSocket connections are limited to 24 hours. `BinanceWebsocketStreamer` handles this by:
-1.  Starting a new WebSocket connection before the 24-hour limit, while the old one keeps serving.
-2.  Waiting until both connections have delivered the same message on every stream. If that takes over 60 s, the new connection is dropped and the handover starts again.
-3.  Gracefully closing the old connection.

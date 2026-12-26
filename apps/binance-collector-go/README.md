@@ -74,11 +74,66 @@ The application uses JSON configuration files. Note: `dt_format` uses Go referen
 }
 ```
 
-`read_timeout` (seconds, default 300) is how long a connection may go without any frame, data or ping, before it is treated as dead and redialled. Binance pings every 20 s on spot and every 3 min on futures.
+### Config fields
+
+Stream config:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `base_url` | `wss://data-stream.binance.vision` | WebSocket server |
+| `refresh_interval` | `82800` (23 h) | Seconds between handovers to a new connection; keep it under Binance's 24-hour limit |
+| `timeout` | `30` | Seconds allowed for the WebSocket handshake |
+| `read_timeout` | `300` | Seconds a connection may go without any frame, data or ping, before it is treated as dead and redialled. Binance pings every 20 s on spot and every 3 min on futures |
+| `connection_limit`, `connection_limit_per_host` | `100`, `30` | Accepted but not used for streams |
+| `streams` | required | The streams to collect |
+
+Each stream:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique name, used in the file path |
+| `stream` | required | Binance stream, such as `btcusdt@aggTrade` |
+| `stale_timeout` | `10` | Seconds without new data before the stream counts as unhealthy. Only used with the systemd watchdog; raise it for quiet streams |
+| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
+| `dt_format` | `2006-01-02` | Date format for `{dt}`; a new file starts when the formatted date changes |
+| `dt_timezone` | `UTC` | Time zone for `{dt}` |
+
+REST config:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `base_url` | `https://api.binance.com` | REST server |
+| `timeout` | `30` | Seconds allowed per request |
+| `max_retries` | `3` | Retries after a failed request |
+| `exponential_base` | `2` | Retry *n* (from 0) waits this number to the power *n*, in seconds. After a 429, `Retry-After` is used instead |
+| `connection_limit` | `100` | Most connections open at once per host |
+| `connection_limit_per_host` | `30` | Most idle connections kept per host |
+| `endpoints` | required | The endpoints to poll |
+
+Each endpoint:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique name, used in the file path |
+| `path` | required | Path and query, such as `api/v3/ticker/24hr?symbol=BTCUSDT` |
+| `polling_interval` | `3600` | Seconds between polls |
+| `start_delay` | `0` | Seconds to wait before the first poll, to spread requests out |
+| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
+| `dt_format` | `2006-01-02` | Date format for `{dt}`; a new file starts when the formatted date changes |
+| `dt_timezone` | `UTC` | Time zone for `{dt}` |
 
 A field left out of the config takes its default; a field that is set is used as given, so `"max_retries": 0` turns retries off. Durations and limits must be positive (`start_delay` and `max_retries` may be 0), `base_url` must be a `ws`/`wss` URL for streams and `http`/`https` for REST, and every `name` (and every `stream`) must be unique. A config that breaks a rule is rejected at startup.
 
-If collection stops for any reason other than a shutdown signal, the process exits with code 1 so systemd's `Restart=` can restart it.
+## Data Organization
+
+By default, data is saved to `{out_dir}/{name}/{YYYY-MM-DD}.jsonl.gz`, where `{name}` is the `name` from the config.
+
+## Running as a service
+
+- **One process per output directory.** Two processes writing to the same directory can destroy each other's data.
+- **After a crash**, about the last 10 s of stream data may be missing, or more on a quiet stream. If the restarted collector writes to the same file again, it repairs the file first. Otherwise, for example after a restart the next day, the file stays unfinished: its data is readable, but gzip tools report an unexpected end of file.
+- **`*.corrupt` files** are files too damaged to repair. They are renamed so nothing is thrown away, and collection continues in a new file. Data in them may still be recoverable by hand.
+- **Exit code 1** means collection stopped for a reason other than a shutdown signal. Set `Restart=on-failure` in the systemd unit to restart it.
 
 ## Development
 

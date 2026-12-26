@@ -5,7 +5,7 @@ Collects market data from Binance and stores it as files for downstream use.
 ## Collecting
 
 **Collector**:
-A service that records Binance market data to files. There are two implementations, Python and Go.
+A service that records Binance market data to files.
 
 **Stream**:
 One Binance WebSocket feed, such as `btcusdt@aggTrade`.
@@ -38,7 +38,7 @@ Dialling again after a connection is lost.
 ## Files
 
 **Output directory**:
-The root of one collector's files; only one collector writes to it.
+The root of one collector's files.
 
 **Event time**:
 When Binance says an event happened. Decides which file a stream message goes in.
@@ -56,4 +56,4 @@ A file whose last gzip member was never closed, usually after a crash.
 Making an unfinished file safe to append to, keeping every complete line.
 
 **Corrupt file**:
-A file damaged in a way repair can't fix; it is set aside, not deleted.
+A file damaged in a way repair can't fix.
