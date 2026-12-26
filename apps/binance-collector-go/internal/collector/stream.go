@@ -27,6 +27,7 @@ type StreamCollector struct {
 	mu        sync.Mutex
 	stats     Stats
 	lastWrite map[string]time.Time // keyed by stream; time of last successful write
+	preparing bool                 // files are being checked, so nothing is written yet
 }
 
 // NewStreamCollector creates a new StreamCollector.
@@ -107,11 +108,57 @@ func (c *StreamCollector) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		c.processMessages(c.streamer.Messages())
+		c.receive(c.streamer.Messages())
 	}()
 
 	wg.Wait()
 	return streamErr
+}
+
+// receive prepares the files and then writes messages until msgs is closed. Repairing a
+// file after a crash can take longer than the streamer's channel can buffer, so messages
+// that arrive meanwhile are kept in memory.
+func (c *StreamCollector) receive(msgs <-chan websocket.Message) {
+	c.setPreparing(true)
+	ready := make(chan struct{})
+	go func() {
+		defer close(ready)
+		now := time.Now()
+		for stream, h := range c.handlers {
+			if err := h.Prepare(now); err != nil {
+				log.Printf("Failed to prepare file for %s, will retry on write: %v", stream, err)
+			}
+		}
+	}()
+
+	for _, msg := range bufferUntil(ready, msgs) {
+		c.writeMessage(msg)
+	}
+	c.setPreparing(false)
+	c.processMessages(msgs)
+}
+
+// bufferUntil collects messages until ready is closed, even if msgs is closed first.
+func bufferUntil(ready <-chan struct{}, msgs <-chan websocket.Message) []websocket.Message {
+	var pending []websocket.Message
+	for {
+		select {
+		case <-ready:
+			return pending
+		case msg, ok := <-msgs:
+			if !ok {
+				<-ready
+				return pending
+			}
+			pending = append(pending, msg)
+		}
+	}
+}
+
+func (c *StreamCollector) setPreparing(preparing bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.preparing = preparing
 }
 
 // processMessages writes messages until msgs is closed. It deliberately does
@@ -119,39 +166,43 @@ func (c *StreamCollector) Run(ctx context.Context) error {
 // have stopped, so reading to the end writes out everything still buffered at
 // shutdown.
 func (c *StreamCollector) processMessages(msgs <-chan websocket.Message) {
+	for msg := range msgs {
+		c.writeMessage(msg)
+	}
+}
+
+func (c *StreamCollector) writeMessage(msg websocket.Message) {
 	type eventTime struct {
 		E json.Number `json:"E"`
 	}
 
-	for msg := range msgs {
-		handler, exists := c.handlers[msg.Stream]
-		if !exists {
-			log.Printf("No handler for stream %s", msg.Stream)
-			continue
-		}
-
-		var evt eventTime
-		_ = json.Unmarshal(msg.Data, &evt)
-
-		eventTimeMs, _ := evt.E.Int64()
-		if eventTimeMs == 0 {
-			eventTimeMs = time.Now().UnixMilli()
-		}
-		ts := time.UnixMilli(eventTimeMs).UTC()
-
-		data := append([]byte(nil), msg.Data...)
-		data = append(data, '\n')
-
-		if _, err := handler.Write(ts, data); err != nil {
-			log.Printf("Failed to write data for %s: %v", msg.Stream, err)
-			continue
-		}
-
-		c.mu.Lock()
-		c.stats.ProcessedCount++
-		c.lastWrite[msg.Stream] = time.Now()
-		c.mu.Unlock()
+	handler, exists := c.handlers[msg.Stream]
+	if !exists {
+		log.Printf("No handler for stream %s", msg.Stream)
+		return
 	}
+
+	var evt eventTime
+	_ = json.Unmarshal(msg.Data, &evt)
+
+	eventTimeMs, _ := evt.E.Int64()
+	if eventTimeMs == 0 {
+		eventTimeMs = time.Now().UnixMilli()
+	}
+	ts := time.UnixMilli(eventTimeMs).UTC()
+
+	data := append([]byte(nil), msg.Data...)
+	data = append(data, '\n')
+
+	if _, err := handler.Write(ts, data); err != nil {
+		log.Printf("Failed to write data for %s: %v", msg.Stream, err)
+		return
+	}
+
+	c.mu.Lock()
+	c.stats.ProcessedCount++
+	c.lastWrite[msg.Stream] = time.Now()
+	c.mu.Unlock()
 }
 
 // runWatchdog sends watchdog heartbeats and health failures. READY=1 is sent by Run.
@@ -183,8 +234,13 @@ func (c *StreamCollector) runWatchdog(ctx context.Context, interval time.Duratio
 // checkHealth reports a watchdog failure for any stream that has not been
 // written to disk within its stale_timeout. It uses write times rather than
 // receive times so that a stream whose writes are failing counts as unhealthy.
+// While the files are being prepared nothing is written, so nothing is checked.
 func (c *StreamCollector) checkHealth() {
 	c.mu.Lock()
+	if c.preparing {
+		c.mu.Unlock()
+		return
+	}
 	lastTimes := make(map[string]time.Time, len(c.lastWrite))
 	for k, v := range c.lastWrite {
 		lastTimes[k] = v
