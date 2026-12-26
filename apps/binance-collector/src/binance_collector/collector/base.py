@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import pathlib
 from abc import ABC, abstractmethod
@@ -10,6 +11,11 @@ import aiohttp
 from binance_collector.file_handlers import DatetimeFileHandler
 
 logger = logging.getLogger(__name__)
+
+
+def to_json_line(data: Any) -> bytes:
+    """Encode *data* as one compact line of JSON."""
+    return json.dumps(data, separators=(",", ":")).encode() + b"\n"
 
 
 class BaseCollector(ABC):
@@ -71,9 +77,16 @@ class BaseCollector(ABC):
         )
 
     def _close_handlers(self) -> None:
-        """Close all file handlers."""
-        for handler in self.file_handlers.values():
-            handler.close()
+        """Close all file handlers, then raise the first error, if any: the last data may be lost."""
+        errors: list[Exception] = []
+        for key, handler in self.file_handlers.items():
+            try:
+                handler.close()
+            except Exception as e:
+                logger.exception("Failed to close the file for '%s'", key)
+                errors.append(e)
+        if errors:
+            raise errors[0]
 
     async def __aenter__(self) -> Self:
         return self

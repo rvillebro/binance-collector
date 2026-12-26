@@ -1,13 +1,14 @@
 import asyncio
-import json
 import logging
 import pathlib
 from datetime import UTC, datetime
+from typing import Any
 
 from binance_core import BinanceWebsocketStreamer
 
-from binance_collector.collector.base import BaseCollector
+from binance_collector.collector.base import BaseCollector, to_json_line
 from binance_collector.config import StreamCollectorConfig, StreamConfig
+from binance_collector.file_handlers import DatetimeFileHandler
 
 __all__ = ["StreamCollector", "StreamConfig"]
 
@@ -88,69 +89,53 @@ class StreamCollector(BaseCollector):
                 return False
         return True
 
+    def _parse(self, msg: dict[str, Any]) -> tuple[DatetimeFileHandler, datetime, bytes] | None:
+        """Return where, under which time and what to write for a combined-stream message, or None to skip it."""
+        stream_name = msg.get("stream")
+        payload = msg.get("data")
+        if not stream_name or payload is None:
+            logger.warning("StreamCollector: Message missing 'stream' or 'data' field: %s", msg)
+            return None
+
+        file_handler = self.file_handlers.get(stream_name)
+        if not file_handler:
+            logger.warning("StreamCollector: No file handler for stream '%s', skipping message", stream_name)
+            return None
+
+        if not isinstance(payload, dict):
+            logger.warning(
+                "StreamCollector: Unexpected payload type for stream '%s': %s", stream_name, type(payload).__name__
+            )
+            return None
+
+        event_time_ms = payload.get("E")
+        if not isinstance(event_time_ms, (int, float)):
+            logger.warning(
+                "StreamCollector: Message missing 'E' field (event time) for stream '%s': %s", stream_name, payload
+            )
+            return None
+        return file_handler, datetime.fromtimestamp(event_time_ms / 1000, tz=UTC), to_json_line(payload)
+
     async def collect(self) -> None:
         """Collect data from the multi-stream and route to appropriate file handlers.
 
-        A bad message is logged and skipped; any other failure is logged and raised,
-        including the stream ending without a stop request.
+        A bad message is logged and skipped; any other failure, including a failed write, is
+        logged and raised, and so is the stream ending without a stop request.
         """
         try:
             async with self.streamer:
-                # The streamer queues messages meanwhile, so a slow repair loses nothing.
-                for handler in self.file_handlers.values():
-                    if self._stop_event.is_set():
-                        break
-                    await asyncio.to_thread(handler.prepare, datetime.now(UTC))
                 async for msg in self.streamer:
                     if self._stop_event.is_set():
                         break
                     try:
-                        # Extract stream name and raw payload from combined format
-                        stream_name = msg.get("stream")
-                        raw_payload = msg.get("data")
-
-                        if not stream_name or raw_payload is None:
-                            logger.warning(
-                                "StreamCollector: Message missing 'stream' or 'data' field: %s",
-                                msg,
-                            )
-                            continue
-
-                        file_handler = self.file_handlers.get(stream_name)
-                        if not file_handler:
-                            logger.warning(
-                                "StreamCollector: No file handler for stream '%s', skipping message",
-                                stream_name,
-                            )
-                            continue
-
-                        if not isinstance(raw_payload, dict):
-                            logger.warning(
-                                "StreamCollector: Unexpected payload type for stream '%s': %s",
-                                stream_name,
-                                type(raw_payload).__name__,
-                            )
-                            continue
-
-                        # Extract timestamp from raw payload (E field = event time in milliseconds)
-                        event_time_ms = raw_payload.get("E")
-                        if not isinstance(event_time_ms, (int, float)):
-                            logger.warning(
-                                "StreamCollector: Message missing 'E' field (event time) for stream '%s': %s",
-                                stream_name,
-                                raw_payload,
-                            )
-                            continue
-                        event_time = datetime.fromtimestamp(event_time_ms / 1000, tz=UTC)
-
-                        # Save raw payload as JSONL (maintaining compatibility)
-                        json_line = json.dumps(raw_payload) + "\n"
-                        file_handler.write(event_time, json_line.encode("utf-8"))
-                        self.items_processed += 1
-
+                        record = self._parse(msg)
                     except Exception:
                         logger.exception("StreamCollector message processing error")
                         continue
+                    if record is not None:
+                        file_handler, event_time, line = record
+                        file_handler.write(event_time, line)
+                        self.items_processed += 1
 
             # The streamer ends iteration quietly when its own loop dies (its __aexit__
             # swallows the error), so a stream that ends without a stop request is a failure.

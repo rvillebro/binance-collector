@@ -130,9 +130,11 @@ Data is saved with the following directory structure by default:
 
 The `{name}` matches the `name` field in the configuration objects.
 
+If the file for a date already exists, for example after a restart, the collector starts a new part next to it: `2026-12-26_002.jsonl.gz`, then `2026-12-26_003.jsonl.gz`, and so on. Read `2026-12-26*.jsonl.gz` to get the whole day.
+
 ## Running as a service
 
-- **One process per output directory.** Two processes writing to the same directory can destroy each other's data.
-- **After a crash**, about the last 10 s of stream data may be missing, or more on a quiet stream. If the restarted collector writes to the same file again, it repairs the file first. Otherwise, for example after a restart the next day, the file stays unfinished: its data is readable, but gzip tools report an unexpected end of file.
-- **`*.corrupt` files** are files too damaged to repair. They are renamed so nothing is thrown away, and collection continues in a new file. Data in them may still be recoverable by hand.
+- **Use one output directory per process.** Two collectors sharing one won't overwrite each other, but their data ends up mixed in parts of the same day.
+- **After a crash**, about the last 10 s of stream data may be missing, or more on a quiet stream. The file being written stays unfinished: its data is readable, but gzip tools report an unexpected end of file, and the last line may be cut off.
+- **If a write fails**, for example because the disk is full, the collector stops with exit code 1.
 - **Exit code 1** means collection stopped for a reason other than a shutdown signal. Set `Restart=on-failure` in the systemd unit to restart it.

@@ -1,19 +1,20 @@
+import contextlib
 import gzip
+import logging
 import pathlib
 import time
 from datetime import UTC, datetime, tzinfo
 from typing import IO, Any
 
-from binance_collector.gzip_repair import repair_unfinished_gzip
+logger = logging.getLogger(__name__)
+
+# On order book data level 9 takes several times the CPU of level 6, for files only a few percent smaller.
+_COMPRESS_LEVEL = 6
+_EXTENSION = ".jsonl.gz"
 
 
 class CompressedBytesTracker:
-    """Wrapper that tracks compressed bytes written to underlying file object.
-
-    Tracks all bytes written to disk during the current session, including
-    gzip headers, compressed data, and trailers. Does not include pre-existing
-    file size when appending to existing files.
-    """
+    """File object for GzipFile that counts the compressed bytes passed on to the real file."""
 
     def __init__(self, file_obj: IO[bytes]):
         self.file_obj = file_obj
@@ -27,29 +28,20 @@ class CompressedBytesTracker:
     def flush(self) -> None:
         self.file_obj.flush()
 
-    def set_file_obj(self, new_file_obj: IO[bytes]) -> None:
-        """Set a new file object, properly closing the old one."""
-        if self.file_obj:
-            self.file_obj.close()
-        self.file_obj = new_file_obj
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self.file_obj, name)
-
 
 class DatetimeFileHandler:
     """A file handler that writes data to a gzip-compressed file with a timestamp in the filename.
 
-    Tracks total bytes written to disk across all files during the session,
-    including gzip headers, compressed data, and trailers.
+    It only writes to files it created itself. If the file for a date already exists, it creates
+    the next free part instead: ``2024-01-15.jsonl.gz``, then ``2024-01-15_002.jsonl.gz``, and so on.
+    So it never appends to a file that a crash left unfinished, and two processes never share one.
 
     A write also flushes to the operating system if *flush_interval* seconds have passed since
     the last flush (0 flushes every write), so a killed process loses little data. Each flush
     makes the file slightly larger. There is no timer: data written since the last flush waits
-    for the next write or for close().
+    for the next write or for close(). The first write to a newly opened file always flushes.
 
-    Before a file is first appended to, it is repaired if a crash left it unfinished. That reads
-    the whole file, so async callers should call prepare() in a thread before the first write.
+    After a failed write, the file is abandoned, since its contents may be cut off anywhere.
     """
 
     def __init__(
@@ -63,58 +55,72 @@ class DatetimeFileHandler:
         self.dt_format = dt_format
         self.dt_timezone = dt_timezone
         self.flush_interval = flush_interval
-        self._last_flush = float("-inf")
+        self._last_flush: float | None = None  # of the open file; None until its first flush
 
-        self._handle: gzip.GzipFile | None = None
+        self._gzip: gzip.GzipFile | None = None
+        self._raw: IO[bytes] | None = None
         self._tracker: CompressedBytesTracker | None = None
-        self._current_filepath: pathlib.Path | None = None
-        self._appendable: set[pathlib.Path] = set()  # checked, or written by this handler
+        self._closed_bytes = 0  # written to files that are closed again
+        self._current: pathlib.Path | None = None  # the open file's path before any part number
+        self._created: dict[pathlib.Path, pathlib.Path] = {}  # the same path -> the file created for it
 
     def _filepath(self, dt: datetime) -> pathlib.Path:
         dt_str = dt.astimezone(self.dt_timezone).strftime(self.dt_format)
         return pathlib.Path(self.filepath_pattern.format(dt=dt_str))
 
-    def prepare(self, dt: datetime) -> None:
-        """Repair the file for *dt* if a crash left it unfinished. Call before the first write."""
-        self._ensure_appendable(self._filepath(dt))
-
-    def _ensure_appendable(self, filepath: pathlib.Path) -> None:
-        if filepath not in self._appendable:
-            repair_unfinished_gzip(filepath)
-            self._appendable.add(filepath)
-
-    def _update_handle(self, filepath: pathlib.Path) -> gzip.GzipFile:
-        if self._handle:
-            self._handle.close()
-        self._ensure_appendable(filepath)
-        # Create directory if it doesn't exist
-        filepath.parent.mkdir(parents=True, exist_ok=True)
-        # Create or update tracker with new file object
-        file_obj = filepath.open("ab")
-        if self._tracker is None:
-            self._tracker = CompressedBytesTracker(file_obj)
+    def _open(self, filepath: pathlib.Path) -> None:
+        if filepath in self._created:  # e.g. a late message just after midnight
+            self._raw = self._created[filepath].open("ab")
         else:
-            self._tracker.set_file_obj(file_obj)
-        return gzip.GzipFile(fileobj=self._tracker, mode="ab")
+            filepath.parent.mkdir(parents=True, exist_ok=True)
+            self._created[filepath], self._raw = _create_next_part(filepath)
+        self._tracker = CompressedBytesTracker(self._raw)
+        self._gzip = gzip.GzipFile(filename="", fileobj=self._tracker, mode="wb", compresslevel=_COMPRESS_LEVEL)
+        self._current = filepath
+        self._last_flush = None
 
     def write(self, dt: datetime, data: bytes) -> None:
         filepath = self._filepath(dt)
-        if self._current_filepath != filepath:
-            self._handle = self._update_handle(filepath)
-            self._current_filepath = filepath
-        if self._handle:
-            self._handle.write(data)
+        if self._current != filepath:
+            self.close()
+            self._open(filepath)
+        assert self._gzip is not None
+        try:
+            self._gzip.write(data)
             now = time.monotonic()
-            if now - self._last_flush >= self.flush_interval:
-                self._handle.flush()
+            if self._last_flush is None or now - self._last_flush >= self.flush_interval:
+                self._gzip.flush()
                 self._last_flush = now
+        except BaseException:
+            self._abandon(filepath)
+            raise
+
+    def _abandon(self, filepath: pathlib.Path) -> None:
+        """Close the file after a failed write, and delete it if nothing was ever written to it."""
+        created = self._created[filepath]
+        with contextlib.suppress(Exception):
+            self.close()  # likely to fail for the same reason as the write
+        self._created.pop(filepath, None)
+        with contextlib.suppress(Exception):  # don't hide the write error
+            if not _has_data(created):
+                created.unlink()
 
     def close(self) -> None:
-        if self._handle:
-            self._handle.close()
-        # Since GzipFile doesn't close the fileobj, we must close it explicitly
-        if self._tracker and hasattr(self._tracker, "file_obj"):
-            self._tracker.file_obj.close()
+        """Finish and close the open file, if any. The handler can be used again afterwards."""
+        gzip_file, raw, current = self._gzip, self._raw, self._current
+        if self._tracker is None or gzip_file is None or raw is None or current is None:
+            return
+        try:
+            try:
+                gzip_file.close()
+            finally:
+                raw.close()  # GzipFile leaves a fileobj it was given open
+        except BaseException:
+            del self._created[current]  # it may be cut off, so never append to it
+            raise
+        finally:
+            self._closed_bytes += self._tracker.bytes_written
+            self._gzip = self._raw = self._tracker = self._current = None
 
     def __enter__(self) -> "DatetimeFileHandler":
         return self
@@ -124,10 +130,31 @@ class DatetimeFileHandler:
 
     @property
     def total_bytes_written(self) -> int:
-        """Get the total number of bytes written to disk across all files.
+        """Total compressed bytes written across all files, including gzip headers and trailers."""
+        return self._closed_bytes + (self._tracker.bytes_written if self._tracker else 0)
 
-        This includes gzip headers, compressed data, and trailers for all
-        files written during the current session. Does not include pre-existing
-        file sizes when appending.
-        """
-        return self._tracker.bytes_written if self._tracker else 0
+
+def _create_next_part(filepath: pathlib.Path) -> tuple[pathlib.Path, IO[bytes]]:
+    """Create *filepath*, or its first free numbered part if it exists, and open it for writing."""
+    extension = _EXTENSION if filepath.name.endswith(_EXTENSION) else filepath.suffix
+    stem = filepath.name.removesuffix(extension)
+    path, part = filepath, 1
+    while True:
+        try:
+            file = path.open("xb")
+        except FileExistsError:
+            part += 1
+            path = filepath.with_name(f"{stem}_{part:03}{extension}")
+            continue
+        if part > 1:
+            logger.info("%s already exists, writing to %s", filepath, path.name)
+        return path, file
+
+
+def _has_data(path: pathlib.Path) -> bool:
+    """Whether anything can be read from the start of a gzip file."""
+    try:
+        with gzip.open(path) as f:
+            return bool(f.read(1))
+    except EOFError:
+        return False
