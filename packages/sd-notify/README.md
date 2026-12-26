@@ -17,4 +17,5 @@ await watchdog.stop()
 ```
 
 - `SystemdManager` sends `READY=1`, `STATUS=...`, `WATCHDOG=1` and `WATCHDOG=trigger` over `NOTIFY_SOCKET`.
-- `AsyncWatchdog` does nothing unless systemd sets `WATCHDOG_USEC`. It pings for as long as the event loop runs, so systemd restarts a process that hangs. It doesn't check whether your service does its job.
+- A failed notification is logged, never raised.
+- `AsyncWatchdog` sends `READY=1`, and pings if systemd sets `WATCHDOG_USEC`. It pings for as long as the event loop runs, so systemd restarts a process that hangs. It doesn't check whether your service does its job.

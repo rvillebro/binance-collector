@@ -5,13 +5,16 @@ import pathlib
 import shutil
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import AsyncIterator, Generator
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
+from urllib.parse import unquote
 
-import aiohttp
 import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from binance_collector.collector import rest as rest_module
 from binance_collector.collector.rest import DEFAULT_RETRY_AFTER, MAX_RETRY_AFTER, RestCollector, parse_retry_after
 from binance_collector.collector.stream import StreamCollector
 from binance_collector.config import RestCollectorConfig, RestEndpointConfig, StreamCollectorConfig, StreamConfig
@@ -33,41 +36,6 @@ class TestRestCollector:
         assert collector.out_dir == pathlib.Path(temp_dir)
         assert collector.base_url == "https://test.api.com"
         assert "ticker" in collector.file_handlers
-
-    async def test_poll_endpoint_url(self, temp_dir: str) -> None:
-        endpoints = [RestEndpointConfig(name="ticker", path="ticker/price", polling_interval=1)]
-        collector = RestCollector(endpoints=endpoints, out_dir=pathlib.Path(temp_dir), base_url="https://test.api.com")
-
-        assert collector.base_url == "https://test.api.com"
-
-        mock_response = AsyncMock()
-        mock_response.status = 200
-        mock_response.json.return_value = {"price": "100"}
-
-        mock_session = MagicMock(spec=aiohttp.ClientSession)
-        mock_session.get.return_value.__aenter__.return_value = mock_response
-
-        with patch.object(RestCollector, "session", new=mock_session):
-            await collector._poll_endpoint(collector.endpoints[0])
-            mock_session.get.assert_called_once_with("https://test.api.com/ticker/price")
-
-    async def test_poll_endpoint_success(self, temp_dir: str) -> None:
-        endpoints = [RestEndpointConfig(name="ticker", path="ticker/price", polling_interval=1)]
-        collector = RestCollector(endpoints=endpoints, out_dir=pathlib.Path(temp_dir))
-
-        mock_response = AsyncMock()
-        mock_response.status = 200
-        mock_response.json.return_value = {
-            "symbol": "BTCUSDT",
-            "price": "50000",
-        }
-
-        mock_session = MagicMock(spec=aiohttp.ClientSession)
-        mock_session.get.return_value.__aenter__.return_value = mock_response
-
-        with patch.object(RestCollector, "session", new=mock_session):
-            result = await collector._poll_endpoint(collector.endpoints[0])
-            assert result == {"symbol": "BTCUSDT", "price": "50000"}
 
 
 class TestStreamCollector:
@@ -195,31 +163,51 @@ class TestStreamCollectorUnexpectedEnd:
             await collector.collect()
 
 
-def _mock_session(*responses: AsyncMock) -> MagicMock:
-    session = MagicMock(spec=aiohttp.ClientSession)
-    session.get.return_value.__aenter__.side_effect = list(responses)
-    return session
+class FakeBinance:
+    """A local REST server that gives the queued responses in order, then empty objects."""
+
+    def __init__(self) -> None:
+        self.url = ""
+        self.responses: list[web.Response] = []
+        self.requests: list[str] = []
+
+    async def handle(self, request: web.Request) -> web.Response:
+        self.requests.append(request.raw_path)
+        return self.responses.pop(0) if self.responses else web.json_response({})
 
 
-def _response(status: int, json: object = None, headers: dict[str, str] | None = None) -> AsyncMock:
-    response = AsyncMock()
-    response.status = status
-    response.reason = "reason"
-    response.headers = headers or {}
-    if isinstance(json, Exception):
-        response.json.side_effect = json
-    else:
-        response.json.return_value = json
-    return response
+@pytest.fixture
+async def binance() -> AsyncIterator[FakeBinance]:
+    fake = FakeBinance()
+    app = web.Application()
+    app.router.add_get("/{path:.*}", fake.handle)
+    async with TestServer(app) as server:
+        fake.url = str(server.make_url("")).rstrip("/")
+        yield fake
+
+
+@pytest.fixture
+async def rest(binance: FakeBinance, tmp_path: pathlib.Path) -> AsyncIterator[RestCollector]:
+    """A collector for two endpoints, with one retry."""
+    endpoints = [RestEndpointConfig(name=n, path=f"api/{n}?symbol=X", polling_interval=3600) for n in ("a", "b")]
+    collector = RestCollector(endpoints=endpoints, out_dir=tmp_path, base_url=binance.url, max_retries=1)
+    yield collector
+    await collector.session.close()
 
 
 class TestRestPolling:
-    async def test_empty_list_response_is_returned_and_written(self, tmp_path: pathlib.Path) -> None:
+    async def test_requests_the_path_as_configured(self, binance: FakeBinance, tmp_path: pathlib.Path) -> None:
+        path = "api/v3/exchangeInfo?symbols=%5B%22BTCUSDT%22,%22ETHUSDT%22%5D"
+        endpoint = RestEndpointConfig(name="info", path=path)
+        collector = RestCollector(endpoints=[endpoint], out_dir=tmp_path, base_url=binance.url)
+        binance.responses = [web.json_response({"symbols": []})]
+        assert await collector._poll_endpoint(endpoint) == {"symbols": []}
+        assert [unquote(r) for r in binance.requests] == ["/" + unquote(path)]
+        await collector.session.close()
+
+    async def test_an_empty_list_is_written(self, tmp_path: pathlib.Path) -> None:
         endpoints = [RestEndpointConfig(name="trades", path="aggTrades", polling_interval=3600)]
         collector = RestCollector(endpoints=endpoints, out_dir=tmp_path)
-
-        with patch.object(RestCollector, "session", new=_mock_session(_response(200, []))):
-            assert await collector._poll_endpoint(endpoints[0]) == []
 
         with patch.object(collector, "_poll_endpoint", AsyncMock(return_value=[])):
             collecting = asyncio.create_task(collector.collect())
@@ -229,38 +217,103 @@ class TestRestPolling:
 
         assert collector.items_processed == 1
 
-    async def test_invalid_json_body_is_retried(self, tmp_path: pathlib.Path) -> None:
-        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=3600)]
-        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path, max_retries=1)
-        bad = _response(200, json=json.JSONDecodeError("cut off", "{", 1))
-        session = _mock_session(bad, _response(200, {"ok": True}))
+    async def test_the_content_type_does_not_matter(self, binance: FakeBinance, rest: RestCollector) -> None:
+        binance.responses = [web.Response(text="[1]", content_type="text/plain")]
+        assert await rest._poll_endpoint(rest.endpoints[0]) == [1]
 
-        with (
-            patch.object(RestCollector, "session", new=session),
-            patch.object(collector, "_wait_unless_stopped", AsyncMock(return_value=False)),
-        ):
-            assert await collector._poll_endpoint(endpoints[0]) == {"ok": True}
+    @pytest.mark.parametrize(
+        "bad", [web.Response(text="{"), web.Response(body=b'"\xff"'), web.Response(status=503)], ids=str
+    )
+    async def test_transient_failures_are_retried(
+        self, binance: FakeBinance, rest: RestCollector, bad: web.Response
+    ) -> None:
+        binance.responses = [bad, web.json_response({"ok": True})]
+        with patch.object(rest, "_wait_unless_stopped", AsyncMock(return_value=False)):
+            assert await rest._poll_endpoint(rest.endpoints[0]) == {"ok": True}
 
-    async def test_http_date_retry_after_falls_back_to_default(self, tmp_path: pathlib.Path) -> None:
-        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=3600)]
-        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path, max_retries=1)
-        limited = _response(429, headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})
-        session = _mock_session(limited, _response(200, {"ok": True}))
+    async def test_a_client_error_is_not_retried(self, binance: FakeBinance, rest: RestCollector) -> None:
+        binance.responses = [web.Response(status=400)]
+        assert await rest._poll_endpoint(rest.endpoints[0]) is None
+        assert len(binance.requests) == 1
 
-        with (
-            patch.object(RestCollector, "session", new=session),
-            patch.object(collector, "_wait_unless_stopped", AsyncMock(return_value=False)) as wait,
-        ):
-            assert await collector._poll_endpoint(endpoints[0]) == {"ok": True}
-        wait.assert_awaited_once_with(DEFAULT_RETRY_AFTER)
+    async def test_a_response_that_is_too_large_is_dropped(
+        self, binance: FakeBinance, rest: RestCollector, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(rest_module, "MAX_RESPONSE_BYTES", 10)
+        binance.responses = [web.json_response("x" * 9)]
+        assert await rest._poll_endpoint(rest.endpoints[0]) is None
+        assert len(binance.requests) == 1
 
     @pytest.mark.parametrize(
         ("value", "expected"),
-        [(None, DEFAULT_RETRY_AFTER), ("5", 5.0), ("-3", 0.0), ("soon", DEFAULT_RETRY_AFTER)],
+        [
+            (None, DEFAULT_RETRY_AFTER),
+            ("5", 5.0),
+            ("-3", 0.0),
+            ("soon", DEFAULT_RETRY_AFTER),
+            ("nan", DEFAULT_RETRY_AFTER),
+            ("Wed, 21 Oct 2026 07:28:00 GMT", DEFAULT_RETRY_AFTER),
+            ("999999999", MAX_RETRY_AFTER),
+        ],
     )
     def test_parse_retry_after(self, value: str | None, expected: float) -> None:
         assert parse_retry_after(value) == expected
 
+
+class TestRateLimit:
+    @pytest.mark.parametrize("status", [418, 429])
+    async def test_every_endpoint_pauses_and_they_resume_one_by_one(
+        self, binance: FakeBinance, rest: RestCollector, monkeypatch: pytest.MonkeyPatch, status: int
+    ) -> None:
+        monkeypatch.setattr(rest_module, "RESUME_SPACING", 0.2)
+        binance.responses = [web.Response(status=status, headers={"Retry-After": "0.3"})]
+        a, b = rest.endpoints
+
+        start = time.monotonic()
+        polling_a = asyncio.create_task(rest._poll_endpoint(a))
+        async with asyncio.timeout(5):
+            while not rest._resume_times:
+                await asyncio.sleep(0.005)
+        polling_b = asyncio.create_task(rest._poll_endpoint(b))
+
+        assert await asyncio.wait_for(polling_a, timeout=5) == {}
+        assert 0.3 <= time.monotonic() - start < 0.5
+        assert not polling_b.done()
+        assert await asyncio.wait_for(polling_b, timeout=5) == {}
+        assert time.monotonic() - start >= 0.5
+
+    async def test_a_pause_is_healthy_and_so_is_the_time_to_recover(self, rest: RestCollector) -> None:
+        now = time.monotonic()
+        for ep in rest.endpoints:
+            rest._active_endpoints[ep.name] = True
+            rest._last_poll_times[ep.name] = now - 10 * 24 * 3600
+        assert not rest.health_check()
+
+        rest._pause(418, 3600)
+        assert rest.health_check()
+        with patch("binance_collector.collector.rest.time.monotonic", return_value=now + 2 * 3600):
+            assert rest.health_check()
+        with patch("binance_collector.collector.rest.time.monotonic", return_value=now + 5 * 3600):
+            assert not rest.health_check()
+
+    async def test_a_shorter_pause_does_not_cut_a_longer_one_short(self, rest: RestCollector) -> None:
+        rest._pause(418, 1000)
+        before = dict(rest._resume_times)
+        rest._pause(429, 1)
+        assert rest._resume_times == before
+
+    async def test_stop_ends_a_pause(self, binance: FakeBinance, rest: RestCollector) -> None:
+        binance.responses = [web.Response(status=429, headers={"Retry-After": "60"})]
+        polling = asyncio.create_task(rest._poll_endpoint(rest.endpoints[0]))
+        async with asyncio.timeout(5):
+            while not rest._resume_times:
+                await asyncio.sleep(0.005)
+        await rest.stop()
+        assert await asyncio.wait_for(polling, timeout=5) is None
+        assert len(binance.requests) == 1
+
+
+class TestOutputFiles:
     async def test_endpoints_sharing_a_path_write_to_their_own_files(self, tmp_path: pathlib.Path) -> None:
         endpoints = [
             RestEndpointConfig(name="depth_a", path="depth?symbol=BTCUSDT"),
@@ -318,6 +371,64 @@ class TestEmptyAndDuplicateConfig:
             StreamCollectorConfig(streams=[StreamConfig(name="x", stream="a"), StreamConfig(name="y", stream="a")])
 
 
+STREAM = {"name": "btc", "stream": "btcusdt@depth"}
+ENDPOINT = {"name": "btc", "path": "depth"}
+
+
+class TestConfigChecks:
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
+            ({"refresh_intervall": 5}, "Extra inputs"),
+            ({"connection_limit": 5}, "Extra inputs"),
+            ({"refresh_interval": 0}, "greater than 0"),
+            ({"timeout": float("inf")}, "finite"),
+            ({"base_url": "https://example.com"}, "ws or wss URL"),
+            ({"base_url": "wss://"}, "ws or wss URL"),
+            ({"streams": [STREAM | {"stale_timeout": -1}]}, "greater than 0"),
+            ({"streams": [STREAM | {"stream": ""}]}, "at least 1 character"),
+            ({"streams": [STREAM | {"name": "a/b"}]}, "file name"),
+            ({"streams": [STREAM | {"name": "{dt}"}]}, "file name"),
+            ({"streams": [STREAM | {"name": ".."}]}, "file name"),
+            ({"streams": [STREAM | {"file_pattern": "{dt}.gz"}]}, r"must contain \{name\}"),
+            ({"streams": [STREAM | {"file_pattern": "{name}/{date}.gz"}]}, "placeholders"),
+            ({"streams": [STREAM | {"dt_timezone": "Mars/Base"}]}, "unknown time zone: Mars/Base"),
+        ],
+    )
+    def test_bad_stream_configs(self, config: dict[str, Any], message: str) -> None:
+        with pytest.raises(ValidationError, match=message):
+            StreamCollectorConfig.model_validate({"streams": [STREAM]} | config)
+
+    @pytest.mark.parametrize(
+        ("config", "message"),
+        [
+            ({"base_url": "wss://example.com"}, "http or https URL"),
+            ({"max_retries": -1}, "greater than or equal to 0"),
+            ({"exponential_base": 0}, "greater than or equal to 1"),
+            ({"endpoints": [ENDPOINT | {"polling_interval": 0}]}, "greater than 0"),
+            ({"endpoints": [ENDPOINT | {"start_delay": -1}]}, "greater than or equal to 0"),
+            ({"endpoints": [ENDPOINT | {"poling_interval": 5}]}, "Extra inputs"),
+        ],
+    )
+    def test_bad_rest_configs(self, config: dict[str, Any], message: str) -> None:
+        with pytest.raises(ValidationError, match=message):
+            RestCollectorConfig.model_validate({"endpoints": [ENDPOINT]} | config)
+
+    def test_good_values(self) -> None:
+        rest = RestCollectorConfig.model_validate(
+            {"base_url": "http://localhost:1/", "timeout": 2.5, "max_retries": 0, "endpoints": [ENDPOINT]}
+        )
+        assert (rest.base_url, rest.timeout) == ("http://localhost:1", 2.5)
+        stream = StreamCollectorConfig.model_validate({"streams": [STREAM | {"dt_timezone": "Europe/Copenhagen"}]})
+        assert str(stream.streams[0].dt_timezone) == "Europe/Copenhagen"
+
+    def test_an_output_directory_may_contain_braces(self, tmp_path: pathlib.Path) -> None:
+        collector = StreamCollector(streams=[StreamConfig.model_validate(STREAM)], out_dir=tmp_path / "{x}")
+        with collector.file_handlers["btcusdt@depth"] as handler:
+            handler.write(datetime(2024, 1, 15, tzinfo=UTC), b"1\n")
+        assert (tmp_path / "{x}" / "btc" / "2024-01-15.jsonl.gz").exists()
+
+
 class TestRestRetryLimits:
     def test_health_threshold_covers_timed_out_retries(self, tmp_path: pathlib.Path) -> None:
         endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=5)]
@@ -327,21 +438,6 @@ class TestRestRetryLimits:
         collector._last_poll_times["ticker"] = time.monotonic() - 127
 
         assert collector.health_check()
-
-    def test_retry_after_is_capped(self) -> None:
-        assert parse_retry_after("100000") == MAX_RETRY_AFTER
-
-    async def test_stop_ends_a_retry_wait(self, tmp_path: pathlib.Path) -> None:
-        endpoints = [RestEndpointConfig(name="ticker", path="ticker", polling_interval=3600)]
-        collector = RestCollector(endpoints=endpoints, out_dir=tmp_path, max_retries=3)
-        session = _mock_session(_response(429, headers={"Retry-After": "60"}))
-
-        with patch.object(RestCollector, "session", new=session):
-            polling = asyncio.create_task(collector._poll_endpoint(endpoints[0]))
-            await asyncio.sleep(0.05)
-            await collector.stop()
-            assert await asyncio.wait_for(polling, timeout=5) is None
-        assert session.get.call_count == 1
 
 
 class _HangingStreamer(_FailingStreamer):

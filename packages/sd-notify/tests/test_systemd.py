@@ -40,6 +40,19 @@ class TestSystemdManager:
         systemd.notify_watchdog_trigger()
         mock_sock.sendto.assert_called_with(b"WATCHDOG=trigger\n", "/run/systemd/notify")
 
+    def test_a_failure_is_logged_once_until_it_works_again(self, caplog: pytest.LogCaptureFixture) -> None:
+        mock_sock = MagicMock()
+        systemd = SystemdManager(sock=mock_sock, addr="/run/systemd/notify")
+        for error in (OSError("gone"), OSError("gone"), None, OSError("gone")):
+            mock_sock.sendto.side_effect = error
+            systemd.notify_watchdog()
+        assert caplog.messages == ["Could not notify systemd: gone"] * 2
+
+    def test_an_abstract_socket(self) -> None:
+        mock_sock = MagicMock()
+        SystemdManager(sock=mock_sock, addr="@notify").notify_ready()
+        mock_sock.sendto.assert_called_once_with(b"READY=1\n", "\0notify")
+
 
 class TestAsyncWatchdog:
     @pytest.fixture
@@ -109,3 +122,16 @@ class TestAsyncWatchdog:
         await asyncio.sleep(1.1)
         await watchdog.stop()
         assert mock_sock.sendto.call_args_list[1:] == [call(b"WATCHDOG=1\n", "/run/systemd/notify")] * 2
+
+    @pytest.mark.parametrize("watchdog_usec", [None, "0", "-5", "soon"])
+    async def test_ready_is_sent_without_a_watchdog(
+        self, monkeypatch: pytest.MonkeyPatch, watchdog_usec: str | None
+    ) -> None:
+        monkeypatch.delenv("WATCHDOG_USEC", raising=False)
+        if watchdog_usec is not None:
+            monkeypatch.setenv("WATCHDOG_USEC", watchdog_usec)
+        mock_sock = MagicMock()
+        watchdog = AsyncWatchdog(SystemdManager(sock=mock_sock, addr="/run/systemd/notify"))
+        await watchdog.start()
+        assert watchdog._task is None
+        mock_sock.sendto.assert_called_once_with(b"READY=1\n", "/run/systemd/notify")

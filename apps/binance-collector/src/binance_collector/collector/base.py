@@ -25,13 +25,9 @@ class BaseCollector(ABC):
         self,
         out_dir: str | pathlib.Path,
         timeout: float = 30.0,
-        connection_limit: int = 100,
-        connection_limit_per_host: int = 30,
     ):
         self.out_dir = pathlib.Path(out_dir)
         self.timeout = timeout
-        self.connection_limit = connection_limit
-        self.connection_limit_per_host = connection_limit_per_host
 
         self.items_processed = 0  # records written so far: REST responses or stream messages
 
@@ -44,12 +40,8 @@ class BaseCollector(ABC):
         """Get or create the HTTP session with proper configuration."""
         if self._session is None:
             timeout = aiohttp.ClientTimeout(total=self.timeout, connect=10)
-            connector = aiohttp.TCPConnector(
-                limit=self.connection_limit,
-                limit_per_host=self.connection_limit_per_host,
-            )
             headers = {"User-Agent": "Binance-Collector/1.0 (Python aiohttp)"}
-            self._session = aiohttp.ClientSession(timeout=timeout, connector=connector, headers=headers)
+            self._session = aiohttp.ClientSession(timeout=timeout, headers=headers)
         return self._session
 
     @property
@@ -72,7 +64,7 @@ class BaseCollector(ABC):
         flush_interval: float,
     ) -> None:
         """Create a DatetimeFileHandler and register it under key in file_handlers."""
-        formatted_file_pattern = file_pattern.format(name=name, dt="{dt}")
+        formatted_file_pattern = file_pattern.replace("{name}", name)
         filepath_pattern = self.out_dir / formatted_file_pattern
         self.file_handlers[key] = DatetimeFileHandler(
             filepath_pattern=str(filepath_pattern),
