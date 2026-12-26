@@ -1,17 +1,13 @@
 # Binance Core
 
-A shared Python library providing core utilities and abstractions for interacting with the Binance API. This package is designed to be lightweight, robust, and reusable by both Python services in this repository.
-
-## Purpose
-
-`binance-core` serves as the foundational package for all Binance-related services. It centralizes common logic such as WebSocket connection management, authentication, and shared data models, ensuring consistency and reducing code duplication.
+A small Python library for streaming Binance market data over WebSocket. The Python collector (`apps/binance-collector`) uses it.
 
 ## Key Features
 
--   **`BinanceWebsocketStreamer`**: A high-level, asynchronous WebSocket client designed for long-term, zero-loss data collection.
+-   **`BinanceWebsocketStreamer`**: A high-level, asynchronous WebSocket client designed for long-running data collection.
     -   **Multi-Stream Support**: Subscribe to multiple Binance streams over a single connection.
-    -   **Automatic Reconnection**: Implements a "warm-up" reconnection strategy to maintain connections beyond the Binance 24-hour limit.
-    -   **Duplicate Detection**: Ensures no data loss or duplication during connection handovers.
+    -   **Handover**: Moves to a new connection every 23 hours, before Binance's 24-hour limit, and reconnects if a connection is lost.
+    -   **Duplicate Detection**: Drops a message identical to the last one on its stream. During a handover, copies from a connection running behind the other can still get through.
     -   **Health Tracking**: Provides methods to monitor the staleness of individual streams.
     -   **Async Iteration**: Supports the `async for` pattern for intuitive message processing.
 
@@ -41,11 +37,11 @@ if __name__ == "__main__":
 
 ### `BinanceWebsocketStreamer`
 
-#### `__init__(self, session, streams, ws_base_url=WS_BASE_URL, ws_refresh_interval=REFRESH_INTERVAL)`
+#### `__init__(self, session, streams, ws_base_url=WS_BASE_URL, ws_refresh_interval=WS_REFRESH_INTERVAL)`
 -   `session`: An active `aiohttp.ClientSession`.
 -   `streams`: A list of Binance stream names (e.g., `["btcusdt@aggTrade"]`).
 -   `ws_base_url`: (Optional) The base URL for Binance WebSockets.
--   `ws_refresh_interval`: (Optional) How often to proactively reconnect in seconds (default: 23 hours).
+-   `ws_refresh_interval`: (Optional) Seconds between handovers (default: 23 hours).
 
 #### `get_time_since_last_update(self) -> dict[str, float | None]`
 Returns a dictionary mapping each stream name to the time (in seconds) since the last message was received.
@@ -55,10 +51,3 @@ Starts the internal message processing and WebSocket handling loops.
 
 #### `stop(self)`
 Signals the streamer to shut down gracefully.
-
-## Connection Management
-
-Binance WebSocket connections are limited to 24 hours. `BinanceWebsocketStreamer` handles this by:
-1.  Starting a new WebSocket connection before the 24-hour limit.
-2.  Waiting for duplicate messages to be received on both old and new connections (to ensure no data loss).
-3.  Gracefully closing the old connection.

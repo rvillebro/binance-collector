@@ -1,0 +1,7 @@
+# Overlap two connections during a handover
+
+Binance closes every WebSocket connection after 24 hours, and stream messages missed meanwhile can't be fetched again. So every 23 hours we open a second connection while the first keeps serving, and drop the duplicates, instead of simply reconnecting and accepting a gap. The old connection is retired once both have delivered the same message on every stream, or after 10 s if the new one is up; it is never closed before the new one has connected.
+
+Duplicate detection must cope with one connection running behind the other, so it compares against a window of recent payloads (1024 per stream), not just the last one.
+
+Source: #6. #7 tracks how far each collector follows this.

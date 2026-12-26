@@ -27,13 +27,13 @@ binance-collector rest <config_path>
 
 ## Key Patterns
 
-- **23-hour reconnection cycle**: Avoids Binance's 24-hour WebSocket limit (implemented in `binance-core`).
+- **23-hour handover**: Avoids Binance's 24-hour WebSocket limit (implemented in `binance-core`). Why: [ADR-0002](../../docs/adr/0002-overlap-connections-during-handover.md).
 - **Event time for rotation**: Streams use the `E` (event time) field; REST uses poll time.
 - **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + worst-case poll + 60 s`, where the worst-case poll is every attempt timing out plus the longest retry waits (`Retry-After` is capped at 300 s for this). Use the `sd-notify` package for all systemd communication.
 - **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`, including any retry wait. A second signal cancels `collect()` (the run fails with exit 1); after that, signals get their default handling.
-- **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`, and re-raise `asyncio.CancelledError` after cleanup.
-- **Flushing**: `DatetimeFileHandler` flushes on write, at most once per `flush_interval`: every response for REST, every 10 s for streams (`FLUSH_INTERVAL` in each collector). This bounds what a crash loses; flushing streams on every message would noticeably hurt compression.
-- **Crash repair**: Before first appending to an existing file, `DatetimeFileHandler` finishes a gzip member that a crash left open, keeping every complete line; otherwise standard readers could not read the file. Files corrupt in other ways are renamed to `*.corrupt`. Collectors call `prepare()` in a thread before their first write, because the check reads the whole file. Only one process may write to an output directory.
+- **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). Transient REST failures (connection errors, timeouts, invalid JSON, 5xx, 429) are retried inside `_poll_endpoint`. `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`, and re-raise `asyncio.CancelledError` after cleanup. Why: [ADR-0001](../../docs/adr/0001-fail-the-process-when-collection-breaks.md).
+- **Flushing**: `DatetimeFileHandler` flushes on write, at most once per `flush_interval`: every response for REST, every 10 s for streams (`FLUSH_INTERVAL` in each collector). Why: [ADR-0003](../../docs/adr/0003-flush-streams-every-10-seconds.md).
+- **Crash repair**: Before first appending to an existing file, `DatetimeFileHandler` finishes a gzip member that a crash left open, keeping every complete line; otherwise standard readers could not read the file. Files corrupt in other ways are renamed to `*.corrupt`. Collectors call `prepare()` in a thread before their first write, because the check reads the whole file. Only one process may write to an output directory. Why: [ADR-0004](../../docs/adr/0004-repair-unfinished-files-before-appending.md).
 - **File format**: Always JSONL + Gzip. Do not change the naming convention without a migration plan for existing data.
 
 ## Constraints

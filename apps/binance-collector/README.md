@@ -1,11 +1,11 @@
 # Binance Data Collector (Python)
 
-A high-performance Python service for collecting real-time and historical data from the Binance API. This service is built with `asyncio` and `aiohttp` for efficient I/O and features a rich terminal interface.
+A high-performance Python service for collecting market data from the Binance API as it is published. It does not backfill history. This service is built with `asyncio` and `aiohttp` for efficient I/O and features a rich terminal interface.
 
 ## Features
 
 -   **Dual Collection Modes**: Supports both real-time WebSocket streams and periodic REST API polling.
--   **Robust Streaming**: Automatically manages WebSocket connections using `binance-core`, including periodic reconnections (every 23 hours) to maintain stability.
+-   **Robust Streaming**: Automatically manages WebSocket connections using `binance-core`, including a handover to a new connection every 23 hours, before Binance's 24-hour limit.
 -   **Efficient Storage**: Saves data in gzip-compressed JSONL files, organized by stream/endpoint and date.
 -   **Graceful Shutdown**: Properly handles termination signals (SIGINT, SIGTERM) to ensure all data is flushed and connections are closed cleanly. A second signal forces the shutdown if the clean one hangs.
 -   **Health Monitoring**: Integrated systemd watchdog support and health checks for both stream and REST collectors.
@@ -43,7 +43,7 @@ Example configs live in [`configs/`](./configs).
         },
         {
             "name": "ethusdt_depth",
-            "stream": "ethusdt@depth20@100ms",
+            "stream": "ethusdt@depth@100ms",
             "file_pattern": "orderbook/{name}/{dt}.jsonl.gz"
         }
     ]
@@ -54,6 +54,8 @@ Pass the output directory via `--out-dir` (defaults to the current working direc
 
 A config must list at least one stream (or endpoint, for REST). Every `name` must be unique, and so must every `stream`: a config that breaks either rule is rejected at startup.
 
+Stream messages without an `E` (event time) field are skipped with a warning. Spot partial-depth streams such as `ethusdt@depth20@100ms` have no `E`, so nothing is written for them ([#7](https://github.com/rvillebro/binance-collector/issues/7), A1).
+
 ### REST Config (`rest_config.json`)
 
 ```json
@@ -62,12 +64,12 @@ A config must list at least one stream (or endpoint, for REST). Every `name` mus
     "endpoints": [
         {
             "name": "btcusdt_ticker_price",
-            "path": "ticker/price?symbol=BTCUSDT",
+            "path": "api/v3/ticker/price?symbol=BTCUSDT",
             "polling_interval": 60
         },
         {
             "name": "btcusdt_klines_1m",
-            "path": "klines?symbol=BTCUSDT&interval=1m&limit=1",
+            "path": "api/v3/klines?symbol=BTCUSDT&interval=1m&limit=1",
             "polling_interval": 60,
             "file_pattern": "klines/{name}/{dt}.jsonl.gz"
         }
@@ -75,9 +77,62 @@ A config must list at least one stream (or endpoint, for REST). Every `name` mus
 }
 ```
 
+### Config fields
+
+Stream config:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `base_url` | `wss://data-stream.binance.vision` | WebSocket server |
+| `refresh_interval` | `82800` (23 h) | Seconds between handovers to a new connection; keep it under Binance's 24-hour limit |
+| `timeout` | `30` | Timeout in seconds for the HTTP session that opens the WebSocket |
+| `connection_limit`, `connection_limit_per_host` | `100`, `30` | Most connections open at once, in total and per host |
+| `streams` | required | The streams to collect |
+
+Each stream:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique name, used in the file path |
+| `stream` | required | Binance stream, such as `btcusdt@aggTrade` |
+| `stale_timeout` | `10` | Seconds without new data before the stream counts as unhealthy. Only used with the systemd watchdog; raise it for quiet streams |
+| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
+| `dt_format` | `%Y-%m-%d` | Date format for `{dt}`; a new file starts when the formatted date changes |
+| `dt_timezone` | `UTC` | Time zone for `{dt}` |
+
+REST config:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `base_url` | `https://api.binance.com` | REST server |
+| `timeout` | `30` | Seconds allowed per request |
+| `max_retries` | `3` | Retries after a failed request |
+| `exponential_base` | `2` | Retry *n* (from 0) waits this number to the power *n*, in seconds. After a 429, `Retry-After` is used instead |
+| `connection_limit`, `connection_limit_per_host` | `100`, `30` | Most connections open at once, in total and per host |
+| `endpoints` | required | The endpoints to poll |
+
+Each endpoint:
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique name, used in the file path |
+| `path` | required | Path and query, such as `api/v3/ticker/24hr?symbol=BTCUSDT` |
+| `polling_interval` | `3600` | Seconds between polls |
+| `start_delay` | `0` | Seconds to wait before the first poll, to spread requests out |
+| `file_pattern` | `{name}/{dt}.jsonl.gz` | File path under the output directory |
+| `dt_format` | `%Y-%m-%d` | Date format for `{dt}`; a new file starts when the formatted date changes |
+| `dt_timezone` | `UTC` | Time zone for `{dt}` |
+
 ## Data Organization
 
 Data is saved with the following directory structure by default:
 `{out_dir}/{name}/{YYYY-MM-DD}.jsonl.gz`
 
 The `{name}` matches the `name` field in the configuration objects.
+
+## Running as a service
+
+- **One process per output directory.** Two processes writing to the same directory can destroy each other's data.
+- **After a crash**, about the last 10 s of stream data may be missing, or more on a quiet stream. If the restarted collector writes to the same file again, it repairs the file first. Otherwise, for example after a restart the next day, the file stays unfinished: its data is readable, but gzip tools report an unexpected end of file.
+- **`*.corrupt` files** are files too damaged to repair. They are renamed so nothing is thrown away, and collection continues in a new file. Data in them may still be recoverable by hand.
+- **Exit code 1** means collection stopped for a reason other than a shutdown signal. Set `Restart=on-failure` in the systemd unit to restart it.

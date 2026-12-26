@@ -8,7 +8,7 @@ Split out of the [cryptic](https://github.com/rvillebro/cryptic) monorepo, with 
 
 -   `apps/binance-collector/`: Python (`asyncio`/`aiohttp`) collector.
 -   `apps/binance-collector-go/`: Go collector for high-performance, concurrent data collection.
--   `packages/binance-core/`: Python Binance WebSocket streamer with 23-hour seamless reconnection.
+-   `packages/binance-core/`: Python Binance WebSocket streamer with a 23-hour handover between connections.
 -   `packages/sd-notify/`: Python systemd sd_notify integration.
 
 The Python components live in a single [uv workspace](https://docs.astral.sh/uv/concepts/projects/workspaces/) with one lockfile and one shared environment.
@@ -43,4 +43,4 @@ See each app's README for configuration details.
 
 ## Development
 
-Run `uv run pytest`, `uv run ty check`, `uv run ruff check --fix .` and `uv run ruff format .` from the root (all Python packages) or inside a package directory. Run `pre-commit run --all-files` before committing. Full details: [AGENTS.md](./AGENTS.md).
+Run `uv run pytest`, `uv run ty check`, `uv run ruff check --fix .` and `uv run ruff format .` from the root (all Python packages) or inside a package directory. Run `pre-commit run --all-files` before committing. Full details: [AGENTS.md](./AGENTS.md). Terms are defined in [GLOSSARY.md](./GLOSSARY.md).
