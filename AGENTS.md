@@ -2,7 +2,7 @@
 
 ## Project Overview
 
-Long-running services that collect real-time market data from Binance WebSocket streams and REST APIs and write it to gzip-compressed JSONL files. There are two interchangeable implementations: a Go one (high performance, low resource) and a Python one.
+Long-running services that collect real-time market data from Binance WebSocket streams and REST APIs and write it to gzip-compressed JSONL files. There are two implementations, meant to be interchangeable: a Go one (high performance, low resource) and a Python one. They still differ in places; [#7](https://github.com/rvillebro/binance-collector/issues/7) lists the known differences.
 
 The collected data feeds the [cryptic](https://github.com/rvillebro/cryptic) trading-bot project, which this repository was split out of.
 
@@ -16,6 +16,9 @@ binance-collector/
 ├── packages/
 │   ├── binance-core/           # Python Binance WebSocket utilities
 │   └── sd-notify/              # Python systemd sd_notify integration
+├── docs/adr/                   # Architecture decision records
+├── docs/agents/                # Config for agent skills
+├── GLOSSARY.md                 # Domain vocabulary
 ├── flake.nix                   # Nix dev environment (use `nix develop` or direnv)
 └── pyproject.toml              # uv workspace root: shared dev deps + ruff/ty/pytest config
 ```
@@ -54,7 +57,7 @@ The Go app is not part of the workspace; use its `make` targets (see its AGENTS.
 pre-commit run --all-files
 ```
 
-Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+format, and ty type checking.
+Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+format, and ty type checking. They run no tests and no Go checks: for Go changes, also run `make format`, `make lint` and `make test` in `apps/binance-collector-go`.
 
 ## Conventions
 
@@ -73,3 +76,7 @@ Issues are tracked as GitHub Issues in `rvillebro/binance-collector` via the `gh
 ### Triage labels
 
 Default canonical triage labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
+
+### Domain docs
+
+Single-context: one root `GLOSSARY.md`, with decisions in `docs/adr/`. See `docs/agents/domain.md`.

@@ -5,7 +5,7 @@ A high-performance Go implementation of the Binance data collector. This service
 ## Features
 
 - **High-Performance REST Polling**: Concurrent collection from multiple REST endpoints with configurable intervals.
-- **Robust WebSocket Streaming**: Real-time data collection with automatic reconnection and stream management.
+- **Robust WebSocket Streaming**: Real-time data collection with automatic reconnects and a handover to a new connection every 23 hours.
 - **Optimized Storage**: Writes data to gzip-compressed JSONL files with automatic rotation.
 - **Systemd Integration**: Built-in support for systemd watchdog and status notifications.
 - **Graceful Shutdown**: Proper signal handling to ensure data integrity during shutdown.
@@ -15,7 +15,7 @@ A high-performance Go implementation of the Binance data collector. This service
 
 ### Prerequisites
 
-- Go 1.22+
+- Go 1.23+
 - Nix (optional, for development environment)
 
 ### Building

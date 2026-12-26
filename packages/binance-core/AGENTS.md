@@ -6,11 +6,12 @@ Shared Python library providing low-level Binance WebSocket streaming. Used by t
 
 Single key class: **`BinanceWebsocketStreamer`** in `src/binance_core/websocket.py`.
 
-**Reconnection strategy (23-hour cycle):**
-1. Start a secondary ("warm-up") connection before the 24-hour Binance limit.
-2. Wait until both connections receive the same message.
+**Handover (every 23 hours, before Binance's 24-hour limit):**
+1. Start a new connection while the old one keeps serving.
+2. Wait up to 60 s for an overlap on every stream. If none comes, drop the new connection and try again.
 3. Switch to the new connection; close the old one.
-4. Use `MessageCache` to detect and drop duplicates during the transition — ensures zero message loss.
+
+Duplicates are dropped by comparing each message with the last one on its stream (`_last_stream_data`). If one connection runs behind the other, its copies get through. [#7](https://github.com/rvillebro/binance-collector/issues/7) (A3–A6) lists the known gaps against the Go streamer.
 
 **Async patterns:**
 - Strictly `asyncio`-based; use `aiohttp` for all networking.
