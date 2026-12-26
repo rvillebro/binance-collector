@@ -6,6 +6,8 @@ import shutil
 import tempfile
 import time
 from collections.abc import Generator
+from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -416,3 +418,51 @@ class TestWriting:
         with pytest.raises(OSError, match="disk full"):
             collector._close_handlers()
         collector.file_handlers["b"].close.assert_called_once()
+
+    @pytest.mark.parametrize("payload", [{"lastUpdateId": 1}, [{"E": 1}], {"E": "x"}, {"E": 10**30}])
+    async def test_without_an_event_time_the_receive_time_is_used(self, tmp_path: pathlib.Path, payload: Any) -> None:
+        collector = StreamCollector(streams=[StreamConfig(name="btc", stream="btcusdt@depth20")], out_dir=tmp_path)
+        streamer = _OneMessageStreamer(collector, {"stream": "btcusdt@depth20", "data": payload})
+
+        before = datetime.now(UTC).date()
+        with patch.object(StreamCollector, "streamer", new=streamer):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        (file,) = (tmp_path / "btc").iterdir()
+        assert file.name.removesuffix(".jsonl.gz") in {str(before), str(datetime.now(UTC).date())}
+        assert json.loads(gzip.decompress(file.read_bytes())) == payload
+
+    async def test_messages_received_before_a_stop_are_written(self, tmp_path: pathlib.Path) -> None:
+        collector = StreamCollector(streams=[StreamConfig(name="btc", stream="btcusdt@depth")], out_dir=tmp_path)
+        streamer = _OneMessageStreamer(collector, {"stream": "btcusdt@depth", "data": {"E": 1}})
+
+        with patch.object(StreamCollector, "streamer", new=streamer):
+            await collector.stop()
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+        assert collector.items_processed == 1
+
+
+class TestStreamHealth:
+    def _collector(self, tmp_path: pathlib.Path) -> StreamCollector:
+        streams = [StreamConfig(name=n, stream=n, stale_timeout=t) for n, t in (("a", 60), ("b", 300))]
+        return StreamCollector(streams=streams, out_dir=tmp_path)
+
+    def test_each_stream_has_its_own_limit(self, tmp_path: pathlib.Path) -> None:
+        collector = self._collector(tmp_path)
+        now = time.monotonic()
+        collector._last_writes = {"a": now - 59, "b": now - 299}
+        assert collector.health_check()
+        collector._last_writes["a"] = now - 61
+        assert not collector.health_check()
+
+    async def test_a_stream_that_never_delivers_becomes_stale(self, tmp_path: pathlib.Path) -> None:
+        collector = self._collector(tmp_path)
+        with patch.object(StreamCollector, "streamer", new=_HangingStreamer()):
+            collecting = asyncio.create_task(collector.collect())
+            await asyncio.sleep(0.01)
+            assert collector.health_check()
+            with patch("binance_collector.collector.stream.time.monotonic", return_value=time.monotonic() + 61):
+                assert not collector.health_check()
+            collecting.cancel()
+            await asyncio.gather(collecting, return_exceptions=True)

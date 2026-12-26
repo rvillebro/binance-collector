@@ -10,11 +10,11 @@ from sd_notify import AsyncWatchdog, SystemdManager
 systemd = SystemdManager()  # no-op when NOTIFY_SOCKET is unset
 systemd.notify_status("5 endpoints | 2h | 1,234 requests")
 
-watchdog = AsyncWatchdog(systemd, health_check=lambda: True)
+watchdog = AsyncWatchdog(systemd)
 await watchdog.start()  # sends READY=1 and pings at WATCHDOG_USEC / 2
 ...
 await watchdog.stop()
 ```
 
 - `SystemdManager` sends `READY=1`, `STATUS=...`, `WATCHDOG=1` and `WATCHDOG=trigger` over `NOTIFY_SOCKET`.
-- `AsyncWatchdog` does nothing unless systemd sets `WATCHDOG_USEC`. After a 30 s grace period it calls `health_check` before each ping, and triggers the watchdog when the check returns `False`.
+- `AsyncWatchdog` does nothing unless systemd sets `WATCHDOG_USEC`. It pings for as long as the event loop runs, so systemd restarts a process that hangs. It doesn't check whether your service does its job.

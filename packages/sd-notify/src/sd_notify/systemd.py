@@ -4,8 +4,7 @@ import asyncio
 import logging
 import os
 import socket
-import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from contextlib import suppress
 from typing import Any
 
@@ -69,21 +68,20 @@ class AsyncWatchdog:
     """Asyncio-based systemd watchdog.
 
     Reads ``WATCHDOG_USEC`` from the environment, sends ``READY=1`` once on
-    startup, then pings systemd at half the watchdog interval.  After a 30 s
-    grace period it starts calling *health_check*; if it returns ``False`` the
-    watchdog is triggered immediately.
+    startup, then pings systemd at half the watchdog interval for as long as the
+    event loop runs.  So systemd restarts a process that hangs; checking whether
+    the service does its job is up to the service.
 
     Usage::
 
-        watchdog = AsyncWatchdog(systemd, collector.health_check)
+        watchdog = AsyncWatchdog(systemd)
         await watchdog.start()
         ...
         await watchdog.stop()
     """
 
-    def __init__(self, notifier: SystemdManager, health_check: Callable[[], bool]) -> None:
+    def __init__(self, notifier: SystemdManager) -> None:
         self._notifier = notifier
-        self._health_check = health_check
         self._stop_event = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
 
@@ -117,17 +115,12 @@ class AsyncWatchdog:
             return
 
         interval = max(1.0, watchdog_usec / 2_000_000)
-        grace_end = time.monotonic() + 30.0
 
-        logger.info("Watchdog started: interval=%.1fs, grace=30s", interval)
+        logger.info("Watchdog started: interval=%.1fs", interval)
         self._notifier.notify_watchdog()
 
         while True:
             if await _wait_with_timeout(self._stop_event.wait(), timeout=interval):
                 break
-
-            if time.monotonic() > grace_end and not self._health_check():
-                logger.error("Health check failed, notifying systemd")
-                self._notifier.notify_watchdog_trigger()
 
             self._notifier.notify_watchdog()

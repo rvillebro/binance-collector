@@ -1,256 +1,293 @@
 import asyncio
-from collections.abc import Callable
+import contextlib
+import json
+from collections.abc import AsyncIterator
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
-from binance_core.websocket import BinanceWebsocketStreamer
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestServer
+from binance_core import websocket
+from binance_core.websocket import DUPLICATE_WINDOW, BinanceWebsocketStreamer, _RecentMessages
+
+A, B = "a@depth", "b@depth"
 
 
-class TestBinanceWebsocketStreamerUnit:
-    def test_streamer_initialization(self, mock_session: MagicMock) -> None:
-        """Test proper initialization of the streamer."""
-        streams = ["btcusdt@aggTrade", "ethusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams)
+class FakeBinance:
+    """A local WebSocket server. Tests decide what each connection receives and when it breaks."""
 
-        assert streamer.streams == streams
-        assert streamer.ws_refresh_interval == 23 * 60 * 60
-        assert not streamer._stop_event.is_set()
+    def __init__(self) -> None:
+        self.url = ""
+        self.connections: list[web.WebSocketResponse] = []
+        self.dials = 0
+        self.refuse = False
+        self.answer_pings = True
+        self.requested: list[str] = []
 
-    def test_streamer_stop(self, mock_session: MagicMock) -> None:
-        """Test the stop method sets the stop event."""
-        streams = ["btcusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams)
+    async def handle(self, request: web.Request) -> web.StreamResponse:
+        self.dials += 1
+        self.requested.append(request.path_qs)
+        if self.refuse:
+            return web.Response(status=503)
+        ws = web.WebSocketResponse(autoping=self.answer_pings)
+        await ws.prepare(request)
+        self.connections.append(ws)
+        async for _ in ws:
+            pass
+        return ws
 
+    async def send(self, connection: int, stream: str, data: Any) -> None:
+        await self.connections[connection].send_str(json.dumps({"stream": stream, "data": data}))
+
+    async def wait_for_connections(self, count: int) -> None:
+        async with asyncio.timeout(5):
+            while len(self.connections) < count:
+                await asyncio.sleep(0.005)
+
+
+@pytest.fixture
+async def binance() -> AsyncIterator[FakeBinance]:
+    fake = FakeBinance()
+    app = web.Application()
+    app.router.add_get("/{path:.*}", fake.handle)
+    async with TestServer(app) as server:
+        fake.url = str(server.make_url("")).replace("http://", "ws://").rstrip("/")
+        yield fake
+        for ws in fake.connections:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+
+@pytest.fixture
+async def session() -> AsyncIterator[aiohttp.ClientSession]:
+    async with aiohttp.ClientSession() as session:
+        yield session
+
+
+async def _next(streamer: BinanceWebsocketStreamer) -> Any:
+    return (await asyncio.wait_for(anext(streamer), timeout=5))["data"]
+
+
+async def _until(condition: Any) -> None:
+    async with asyncio.timeout(5):
+        while not condition():
+            await asyncio.sleep(0.005)
+
+
+class TestReceiving:
+    async def test_messages_from_every_stream(self, binance: FakeBinance, session: aiohttp.ClientSession) -> None:
+        async with BinanceWebsocketStreamer(session, [A, B], ws_base_url=binance.url) as streamer:
+            await binance.wait_for_connections(1)
+            await binance.send(0, A, {"n": 1})
+            await binance.send(0, B, [2])
+            assert await anext(streamer) == {"stream": A, "data": {"n": 1}}
+            assert await anext(streamer) == {"stream": B, "data": [2]}
+        assert binance.requested == ["/stream?streams=a@depth/b@depth"]
+
+    async def test_a_path_in_the_base_url_is_kept(self, binance: FakeBinance, session: aiohttp.ClientSession) -> None:
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url + "/market/"):
+            await binance.wait_for_connections(1)
+        assert binance.requested == ["/market/stream?streams=a@depth"]
+
+    async def test_unusable_messages_are_ignored(self, binance: FakeBinance, session: aiohttp.ClientSession) -> None:
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url) as streamer:
+            await binance.wait_for_connections(1)
+            for text in ("not json", "[]", '{"e":"serverShutdown"}', '{"stream":"other","data":1}', '{"stream":[]}'):
+                await binance.connections[0].send_str(text)
+            await binance.send(0, A, 1)
+            assert await _next(streamer) == 1
+
+    async def test_received_messages_can_be_read_after_stop(
+        self, binance: FakeBinance, session: aiohttp.ClientSession
+    ) -> None:
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url) as streamer:
+            await binance.wait_for_connections(1)
+            for n in range(3):
+                await binance.send(0, A, n)
+            await _until(lambda: streamer._queue.qsize() == 3)
+            streamer.stop()
+            assert [m["data"] async for m in streamer] == [0, 1, 2]
+
+    async def test_a_full_queue_fails_the_streamer(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "MAX_QUEUE", 2)
+        streamer = BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url)
+        running = asyncio.create_task(streamer.start())
+        await binance.wait_for_connections(1)
+        for n in range(3):
+            await binance.send(0, A, n)
+        with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match="2 messages behind"), flatten_subgroups=True):
+            await asyncio.wait_for(running, timeout=5)
+        assert [m["data"] async for m in streamer] == [0, 1]
+
+
+class TestDuplicates:
+    def test_copies_from_a_connection_running_behind(self) -> None:
+        recent = _RecentMessages()
+        assert [recent.seen_or_add(m) for m in "abcabcd"] == [False] * 3 + [True] * 3 + [False]
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            {"e": "depthUpdate", "U": 1, "u": 5, "b": [], "a": []},
+            {"e": "aggTrade", "a": 7, "p": "1.0"},
+            {"e": "trade", "t": 7, "p": "1.0"},
+        ],
+    )
+    async def test_copies_with_another_event_time(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, data: dict[str, Any]
+    ) -> None:
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url) as streamer:
+            await binance.wait_for_connections(1)
+            for event_time in (1000, 1001):
+                await binance.send(0, A, {**data, "E": event_time})
+            await binance.send(0, A, "last")
+            assert await _next(streamer) == {**data, "E": 1000}
+            assert await _next(streamer) == "last"
+
+    async def test_unchanged_messages_without_an_id_are_kept(
+        self, binance: FakeBinance, session: aiohttp.ClientSession
+    ) -> None:
+        klines = [{"e": "kline", "E": n, "k": {"t": 1, "c": "1.0"}} for n in (1000, 2000)]
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url) as streamer:
+            await binance.wait_for_connections(1)
+            for kline in klines:
+                await binance.send(0, A, kline)
+            assert [await _next(streamer) for _ in klines] == klines
+
+    def test_only_recent_messages_are_remembered(self) -> None:
+        recent = _RecentMessages()
+        for n in range(DUPLICATE_WINDOW + 1):
+            assert not recent.seen_or_add(str(n))
+        assert recent.seen_or_add("1")
+        assert not recent.seen_or_add("0")
+        assert len(recent._seen) == len(recent._order) == DUPLICATE_WINDOW
+
+
+class TestReconnect:
+    async def test_a_stable_connection_is_redialled_at_once(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "STABLE_AFTER", 0.0)
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url) as streamer:
+            await binance.wait_for_connections(1)
+            await binance.connections[0].close()
+            async with asyncio.timeout(0.5):
+                await binance.wait_for_connections(2)
+            await binance.send(1, A, "after")
+            assert await _next(streamer) == "after"
+
+    async def test_failed_dials_back_off(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        delays: list[float] = []
+        real_sleep = asyncio.sleep
+
+        async def sleep(delay: float) -> None:
+            if delay >= 1:
+                delays.append(delay)
+            await real_sleep(0 if delay < 1000 else delay)
+
+        monkeypatch.setattr(websocket.asyncio, "sleep", sleep)
+        binance.refuse = True
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url):
+            async with asyncio.timeout(5):
+                while binance.dials < 11:
+                    await real_sleep(0.005)
+        assert [d for d in delays if d < 1000][:10] == [1, 2, 4, 8, 16, 32, 64, 128, 256, 300]
+
+    async def test_a_silent_connection_is_replaced(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "HEARTBEAT", 0.2)
+        monkeypatch.setattr(websocket, "STABLE_AFTER", 0.0)
+        binance.answer_pings = False
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url):
+            await binance.wait_for_connections(2)
+
+    async def test_a_quiet_connection_that_answers_pings_is_kept(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "HEARTBEAT", 0.1)
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url):
+            await binance.wait_for_connections(1)
+            await asyncio.sleep(0.6)
+            assert binance.dials == 1
+
+
+class TestHandover:
+    @pytest.fixture(autouse=True)
+    def _overlap_wait(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(websocket, "OVERLAP_WAIT", 0.3)
+
+    async def test_switches_once_every_stream_overlapped(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "OVERLAP_WAIT", 60)
+        async with BinanceWebsocketStreamer(
+            session, [A, B], ws_base_url=binance.url, ws_refresh_interval=0.3
+        ) as streamer:
+            await binance.wait_for_connections(2)
+            for connection in (0, 1):
+                await binance.send(connection, A, 1)
+            await asyncio.sleep(0.05)
+            assert not binance.connections[0].closed  # B has not overlapped yet
+            for connection in (1, 0):  # either connection may be ahead
+                await binance.send(connection, B, 1)
+            await _until(lambda: binance.connections[0].closed)
+            await binance.send(1, A, 2)
+            assert [await _next(streamer) for _ in range(3)] == [1, 1, 2]
+
+    async def test_a_quiet_stream_does_not_block_it(self, binance: FakeBinance, session: aiohttp.ClientSession) -> None:
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url, ws_refresh_interval=0.1):
+            await binance.wait_for_connections(2)
+            assert not binance.connections[0].closed
+            await _until(lambda: binance.connections[0].closed)
+            assert not binance.connections[1].closed
+
+    async def test_the_old_connection_serves_until_the_new_one_connects(
+        self, binance: FakeBinance, session: aiohttp.ClientSession
+    ) -> None:
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url, ws_refresh_interval=0.1) as streamer:
+            await binance.wait_for_connections(1)
+            binance.refuse = True
+            await asyncio.sleep(0.6)  # past the refresh interval and the wait for an overlap
+            assert binance.dials > 1
+            await binance.send(0, A, "still here")
+            assert await _next(streamer) == "still here"
+            binance.refuse = False
+            await _until(lambda: binance.connections[0].closed)
+
+    async def test_the_old_connection_is_redialled_meanwhile(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "OVERLAP_WAIT", 60)
+        monkeypatch.setattr(websocket, "STABLE_AFTER", 0.0)
+        async with BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url, ws_refresh_interval=0.1):
+            await binance.wait_for_connections(2)
+            await binance.connections[0].close()
+            await binance.wait_for_connections(3)
+
+    async def test_stop_ends_it(
+        self, binance: FakeBinance, session: aiohttp.ClientSession, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(websocket, "OVERLAP_WAIT", 60)
+        streamer = BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url, ws_refresh_interval=0.1)
+        running = asyncio.create_task(streamer.start())
+        await binance.wait_for_connections(2)
         streamer.stop()
-        assert streamer._stop_event.is_set()
+        await asyncio.wait_for(running, timeout=2)
+        await _until(lambda: all(c.closed for c in binance.connections))
 
-    def test_get_time_since_last_update(self, mock_session: MagicMock) -> None:
-        """Test tracking of message times."""
-        streams = ["btcusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams)
 
-        times = streamer.get_time_since_last_update()
-        assert "btcusdt@aggTrade" in times
-        assert times["btcusdt@aggTrade"] is None
-
-    async def test_websocket_url_generation(self, mock_session: MagicMock) -> None:
-        """Test that the combined stream URL is correctly constructed."""
-        streams = ["btcusdt@aggTrade", "ethusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams)
-
-        mock_ws = AsyncMock()
-        mock_session.ws_connect.return_value = mock_ws
-
-        # We need to mock the async iterator of the websocket
-        mock_ws.__aiter__.return_value = []
-
-        with patch.object(streamer, "_raw_queue", new=AsyncMock()):
-            # We just want to check if the URL is correct
-            task = asyncio.create_task(streamer._websocket_handler("test-task"))
-            await asyncio.sleep(0.1)
-            task.cancel()
-
-            expected_url = f"{streamer.ws_base_url}/stream?streams=btcusdt@aggTrade/ethusdt@aggTrade"
-            mock_session.ws_connect.assert_called_once_with(expected_url)
-
-    async def test_ws_handler_restarts_on_connection_close(
-        self, mock_session: MagicMock, mock_ws_response: AsyncMock
-    ) -> None:
-        """Mock the WebSocket iterator ending abruptly (server closes connection)."""
-        streams = ["btcusdt@aggTrade"]
-        # Set ws_refresh_interval high to avoid periodic reconnection during test
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams, ws_refresh_interval=1000)
-
-        # First connection ends immediately
-        mock_ws_response.__aiter__.return_value = []
-
-        # Start streamer in a task
-        start_task = asyncio.create_task(streamer.start())
-
-        try:
-            # Give it a moment to start and detect the first connection closed
-            await asyncio.sleep(0.2)
-
-            # Verify ws_connect was called at least twice (initial + restart)
-            assert mock_session.ws_connect.call_count >= 2
-        finally:
-            streamer.stop()
-            await asyncio.wait_for(start_task, timeout=2.0)
-
-    async def test_ws_handler_restarts_on_exception(self, mock_session: MagicMock, mock_ws_response: AsyncMock) -> None:
-        """Mock ws.__aiter__ raising an exception."""
-        streams = ["btcusdt@aggTrade"]
-        # Set ws_refresh_interval high to avoid periodic reconnection during test
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams, ws_refresh_interval=1000)
-
-        # Mock exception on iteration
-        mock_ws_response.__aiter__.side_effect = aiohttp.ClientError("Connection reset")
-
-        start_task = asyncio.create_task(streamer.start())
-        try:
-            await asyncio.sleep(0.2)
-            assert mock_session.ws_connect.call_count >= 2
-        finally:
-            streamer.stop()
-            await asyncio.wait_for(start_task, timeout=2.0)
-
-    async def test_no_message_loss_during_restart(
-        self,
-        mock_session: MagicMock,
-        mock_ws_response: AsyncMock,
-        message_factory: Callable[[str, dict[str, Any]], MagicMock],
-    ) -> None:
-        """Simulate messages arriving, connection closing, then restart."""
-        streams = ["btcusdt@aggTrade"]
-        # Set ws_refresh_interval high to avoid periodic reconnection during test
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams, ws_refresh_interval=1000)
-
-        msg1 = message_factory("btcusdt@aggTrade", {"id": 1})
-        msg2 = message_factory("btcusdt@aggTrade", {"id": 2})
-
-        # First connection yields one message then ends
-        mock_ws_response.__aiter__.return_value = [msg1]
-
-        start_task = asyncio.create_task(streamer.start())
-
-        # Wait for msg1 to be processed
-        try:
-            received1 = await asyncio.wait_for(streamer.__anext__(), timeout=2.0)
-            assert received1["data"]["id"] == 1
-
-            # Now the first WS task should have finished and restarted
-            # Update mock for second connection
-            mock_ws_response.__aiter__.return_value = [msg2]
-
-            # Wait for msg2 from the restarted connection
-            received2 = await asyncio.wait_for(streamer.__anext__(), timeout=2.0)
-            assert received2["data"]["id"] == 2
-        finally:
-            streamer.stop()
-            await asyncio.wait_for(start_task, timeout=2.0)
-
-    async def test_successful_reconnection_on_duplicate(
-        self,
-        mock_session: MagicMock,
-        mock_ws_response: AsyncMock,
-        message_factory: Callable[[str, dict[str, Any]], MagicMock],
-    ) -> None:
-        """Mock both connections receiving the same message."""
-        streams = ["btcusdt@aggTrade"]
-        # Short refresh interval to trigger reconnection quickly
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams, ws_refresh_interval=0.5)
-
-        msg = message_factory("btcusdt@aggTrade", {"id": 100})
-
-        # Mock the websocket to yield the same message indefinitely
-        # We need a custom async iterator to simulate live behavior
-        class AsyncIter:
-            def __init__(self, items: list[Any]) -> None:
-                self.items = items
-
-            def __aiter__(self) -> "AsyncIter":
-                return self
-
-            async def __anext__(self) -> Any:
-                if not self.items:
-                    await asyncio.sleep(0.5)
-                    raise StopAsyncIteration
-                return self.items.pop(0)
-
-        # Initial connection
-        mock_ws_response.__aiter__.side_effect = [
-            AsyncIter([msg, msg]),  # First connection receives msg twice (one is duplicate)
-            AsyncIter([msg, msg]),  # Second connection (warm-up) receives same msg
-            AsyncIter([]),  # Third connection if needed
-        ]
-
-        start_task = asyncio.create_task(streamer.start())
-
-        try:
-            # Wait for reconnection to happen
-            # Reconnection is triggered by ws_refresh_interval=0.5
-            # We need to wait enough for the duplicate event to be set and handle_reconnection to complete
-            for _ in range(10):
-                if mock_session.ws_connect.call_count >= 2:
-                    break
-                await asyncio.sleep(0.2)
-
-            assert mock_session.ws_connect.call_count >= 2
-        finally:
-            streamer.stop()
-            # Don't use wait_for here as it might be patched globally if we're not careful
-            # but here we only patched it in test_reconnection_timeout_cancels_new_task
-            await asyncio.wait_for(start_task, timeout=2.0)
-
-    async def test_reconnection_timeout_cancels_new_task(
-        self, mock_session: MagicMock, mock_ws_response: AsyncMock
-    ) -> None:
-        """Mock new connection not receiving duplicates within timeout."""
-        streams = ["btcusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams, ws_refresh_interval=0.5)
-
-        # Mock _handle_reconnection timeout by never setting _duplicate_event
-        # We can patch asyncio.wait_for to raise TimeoutError immediately for the reconnection
-        with patch("asyncio.wait_for", side_effect=[asyncio.TimeoutError, asyncio.CancelledError, None, None, None]):
-            start_task = asyncio.create_task(streamer.start())
-            await asyncio.sleep(0.3)
-            # Should have tried to reconnect and timed out
-            streamer.stop()
-            await start_task
-
-    async def test_message_processor_restarts_on_failure(
-        self, mock_session: MagicMock, mock_ws_response: AsyncMock
-    ) -> None:
-        """Mock _message_processor raising an exception."""
-        streams = ["btcusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams)
-
-        # Patch _message_processor to fail once
-        original_processor = streamer._message_processor
-        call_count = 0
-
-        async def failing_processor(name: str) -> None:
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise Exception("Processor failure")
-            await original_processor(name)
-
-        with patch.object(streamer, "_message_processor", side_effect=failing_processor):
-            start_task = asyncio.create_task(streamer.start())
-            try:
-                await asyncio.sleep(0.2)
-                assert call_count >= 2
-            finally:
-                streamer.stop()
-                await asyncio.wait_for(start_task, timeout=2.0)
-
-    async def test_duplicate_message_filtered(
-        self,
-        mock_session: MagicMock,
-        mock_ws_response: AsyncMock,
-        message_factory: Callable[[str, dict[str, Any]], MagicMock],
-    ) -> None:
-        """Send the same message twice. Verify only one reaches _iterator_queue."""
-        streams = ["btcusdt@aggTrade"]
-        streamer = BinanceWebsocketStreamer(session=mock_session, streams=streams)
-
-        msg = message_factory("btcusdt@aggTrade", {"id": 1})
-
-        mock_ws_response.__aiter__.return_value = [msg, msg]
-
-        start_task = asyncio.create_task(streamer.start())
-
-        try:
-            # Should only get one message
-            received = await asyncio.wait_for(streamer.__anext__(), timeout=2.0)
-            assert received["data"]["id"] == 1
-
-            # Second message should be filtered, so __anext__ should block if we try again
-            # or we can check the queue size
-            await asyncio.sleep(0.1)
-            assert streamer._iterator_queue.empty()
-        finally:
-            streamer.stop()
-            await asyncio.wait_for(start_task, timeout=2.0)
+async def test_cancelling_start_closes_the_connection(binance: FakeBinance, session: aiohttp.ClientSession) -> None:
+    streamer = BinanceWebsocketStreamer(session, [A], ws_base_url=binance.url)
+    running = asyncio.create_task(streamer.start())
+    await binance.wait_for_connections(1)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await _until(lambda: binance.connections[0].closed)
+    assert json.dumps([m async for m in streamer]) == "[]"

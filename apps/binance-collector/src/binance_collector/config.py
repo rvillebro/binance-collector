@@ -23,7 +23,7 @@ class StreamConfig(BaseModel):
 
     name: str
     stream: str
-    stale_timeout: float = 10.0
+    stale_timeout: float = 60.0
     file_pattern: str = "{name}/{dt}.jsonl.gz"
     dt_format: str = "%Y-%m-%d"
     dt_timezone: tzinfo = Field(default_factory=lambda: UTC)

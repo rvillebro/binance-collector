@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Iterator
 
 import pytest
+from binance_collector import runner
 from binance_collector.collector.base import BaseCollector
 from binance_collector.runner import RunProfile, format_bytes, format_elapsed_time, run
 from rich.console import Console
@@ -229,3 +230,43 @@ async def test_names_with_markup_are_shown_literally(tmp_path: pathlib.Path) -> 
     output = console.file.getvalue()
     assert "depth[/v3]" in output
     assert "out[/x]" in output
+
+
+class StaleCollector(FakeCollector):
+    """Runs until stopped, but reports itself unhealthy."""
+
+    def __init__(self, out_dir: pathlib.Path) -> None:
+        super().__init__(out_dir, until_stopped=True)
+        self.health_checks = 0
+
+    def health_check(self) -> bool:
+        self.health_checks += 1
+        return False
+
+
+class TestHealth:
+    @pytest.fixture(autouse=True)
+    def _check_often(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(runner, "_HEALTH_CHECK_INTERVAL", 0.0)
+
+    async def test_an_unhealthy_collector_is_stopped_and_fails_the_run(self, tmp_path: pathlib.Path) -> None:
+        collector = StaleCollector(tmp_path)
+        with pytest.raises(RuntimeError, match="unhealthy"):
+            await asyncio.wait_for(run(collector, PROFILE, tmp_path, console=None), timeout=5)
+        assert collector.stop_calls == 1
+
+    async def test_one_that_does_not_stop_is_cancelled(
+        self, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(runner, "_UNHEALTHY_STOP_TIMEOUT", 0.05)
+        collector = StubbornCollector(tmp_path)
+        monkeypatch.setattr(collector, "health_check", lambda: False)
+        with pytest.raises(RuntimeError, match="unhealthy"):
+            await asyncio.wait_for(run(collector, PROFILE, tmp_path, console=None), timeout=5)
+        assert collector.cancelled
+
+    async def test_a_stopping_collector_is_not_checked(self, tmp_path: pathlib.Path) -> None:
+        collector = StaleCollector(tmp_path)
+        await collector.stop()
+        await asyncio.wait_for(run(collector, PROFILE, tmp_path, console=None), timeout=5)
+        assert collector.health_checks == 0

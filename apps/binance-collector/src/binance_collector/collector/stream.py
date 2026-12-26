@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import pathlib
+import time
 from datetime import UTC, datetime
 from typing import Any
 
@@ -16,6 +17,17 @@ logger = logging.getLogger(__name__)
 
 # Seconds between flushes. On @depth streams 10 s adds about 1% to total file size; every message adds about 10%.
 FLUSH_INTERVAL = 10.0
+
+
+def _event_time(payload: Any) -> datetime:
+    """Return a payload's event time (``E``, in milliseconds), or the current time if it has none."""
+    event_time_ms = payload.get("E") if isinstance(payload, dict) else None
+    if isinstance(event_time_ms, (int, float)):
+        try:
+            return datetime.fromtimestamp(event_time_ms / 1000, tz=UTC)
+        except (ValueError, OverflowError, OSError):
+            logger.warning("Ignoring an impossible event time: %s", event_time_ms)
+    return datetime.now(UTC)
 
 
 class StreamCollector(BaseCollector):
@@ -43,6 +55,7 @@ class StreamCollector(BaseCollector):
         self.base_url = base_url
         self.refresh_interval = refresh_interval
         self._stale_timeouts: dict[str, float] = {}
+        self._last_writes: dict[str, float] = {}
 
         self._streamer: BinanceWebsocketStreamer | None = None
 
@@ -65,29 +78,18 @@ class StreamCollector(BaseCollector):
         return self._streamer
 
     def health_check(self) -> bool:
-        """Check if all streams are healthy.
+        """Check that every stream was written to within its stale_timeout.
 
-        Returns
-        -------
-        bool
-            True if all streams are healthy, False otherwise.
+        Until its first message is written, a stream is measured from the start of the collection.
         """
-        stream_times = self.streamer.get_time_since_last_update()
-
-        for stream, staleness in stream_times.items():
-            if staleness is None:
-                # Stream never received data and grace period ended
-                logger.error("Stream %s never received data", stream)
-                return False
-
-            if staleness > self._stale_timeouts.get(stream, 10.0):
-                logger.error(
-                    "Stream %s stale: %.1fs since last update",
-                    stream,
-                    staleness,
-                )
-                return False
-        return True
+        now = time.monotonic()
+        healthy = True
+        for stream, stale_timeout in self._stale_timeouts.items():
+            staleness = now - self._last_writes.get(stream, now)
+            if staleness > stale_timeout:
+                logger.error("Stream %s is stale: nothing written for %.0f s", stream, staleness)
+                healthy = False
+        return healthy
 
     def _parse(self, msg: dict[str, Any]) -> tuple[DatetimeFileHandler, datetime, bytes] | None:
         """Return where, under which time and what to write for a combined-stream message, or None to skip it."""
@@ -102,19 +104,7 @@ class StreamCollector(BaseCollector):
             logger.warning("StreamCollector: No file handler for stream '%s', skipping message", stream_name)
             return None
 
-        if not isinstance(payload, dict):
-            logger.warning(
-                "StreamCollector: Unexpected payload type for stream '%s': %s", stream_name, type(payload).__name__
-            )
-            return None
-
-        event_time_ms = payload.get("E")
-        if not isinstance(event_time_ms, (int, float)):
-            logger.warning(
-                "StreamCollector: Message missing 'E' field (event time) for stream '%s': %s", stream_name, payload
-            )
-            return None
-        return file_handler, datetime.fromtimestamp(event_time_ms / 1000, tz=UTC), to_json_line(payload)
+        return file_handler, _event_time(payload), to_json_line(payload)
 
     async def collect(self) -> None:
         """Collect data from the multi-stream and route to appropriate file handlers.
@@ -122,11 +112,14 @@ class StreamCollector(BaseCollector):
         A bad message is logged and skipped; any other failure, including a failed write, is
         logged and raised, and so is the stream ending without a stop request.
         """
+        start = time.monotonic()
+        self._last_writes = {cfg.stream: start for cfg in self.streams}
         try:
             async with self.streamer:
+                if self._stop_event.is_set():  # stopped before there was a streamer to stop
+                    self.streamer.stop()
+                # After a stop, this still writes the messages already received.
                 async for msg in self.streamer:
-                    if self._stop_event.is_set():
-                        break
                     try:
                         record = self._parse(msg)
                     except Exception:
@@ -135,7 +128,10 @@ class StreamCollector(BaseCollector):
                     if record is not None:
                         file_handler, event_time, line = record
                         file_handler.write(event_time, line)
+                        self._last_writes[msg["stream"]] = time.monotonic()
                         self.items_processed += 1
+                        if self.items_processed % 100 == 0:
+                            await asyncio.sleep(0)  # a backlog must not keep other tasks from running
 
             # The streamer ends iteration quietly when its own loop dies (its __aexit__
             # swallows the error), so a stream that ends without a stop request is a failure.

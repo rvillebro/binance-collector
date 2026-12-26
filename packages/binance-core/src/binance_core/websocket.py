@@ -1,8 +1,10 @@
 import asyncio
 import contextlib
+import json
 import logging
 import time
-import uuid
+from collections import deque
+from collections.abc import Hashable
 from types import TracebackType
 from typing import Any
 
@@ -10,22 +12,76 @@ import aiohttp
 
 logger = logging.getLogger(__name__)
 
+# Ping the server after this many seconds without data. Without an answer within half
+# that time, the connection counts as dead. This finds connections that broke silently.
+HEARTBEAT = 30.0
+
+# A handover waits this long for an overlap on every stream. After that it switches as
+# soon as the new connection is up, because a quiet stream may never overlap.
+OVERLAP_WAIT = 10.0
+
+# How far one connection may run behind the other, in messages per stream, and still
+# have its copies recognised.
+DUPLICATE_WINDOW = 1024
+
+# A connection that lasted this many seconds is redialled at once when it is lost.
+# Otherwise redials back off, from 1 s up to MAX_BACKOFF.
+STABLE_AFTER = 10.0
+MAX_BACKOFF = 300.0
+
+# Messages waiting to be read by the consumer before the streamer gives up.
+MAX_QUEUE = 100_000
+
+
+def _identity(data: Any, text: str) -> Hashable:
+    """Return what makes a message the same on every connection.
+
+    Order book and trade messages are identified by their update or trade IDs. Their text can't
+    be compared, because Binance's servers may give the same message event times (``E``) a
+    millisecond apart. Messages without an ID, such as klines, are identified by their full text.
+    """
+    if isinstance(data, dict):
+        ids = tuple(data[key] if isinstance(data.get(key), int) else None for key in ("U", "u", "a", "t"))
+        if any(i is not None for i in ids):
+            return ids
+    return text
+
+
+class _RecentMessages:
+    """Remembers the last DUPLICATE_WINDOW messages of one stream, by the hash of their identity."""
+
+    def __init__(self) -> None:
+        self._order: deque[int] = deque()
+        self._seen: set[int] = set()
+
+    def seen_or_add(self, message: Hashable) -> bool:
+        """Return True if *message* is remembered; otherwise remember it and return False."""
+        key = hash(message)
+        if key in self._seen:
+            return True
+        if len(self._order) == DUPLICATE_WINDOW:
+            self._seen.remove(self._order.popleft())
+        self._order.append(key)
+        self._seen.add(key)
+        return False
+
 
 class BinanceWebsocketStreamer:
-    """Binance WebSocket streamer for real-time data collection.
+    """Streams messages from one or more Binance streams, for as long as needed.
 
-    Manages WebSocket connection to Binance data streams with periodic refreshes
-    to maintain connection stability. Supports both single and multiple streams.
+    Lost connections are redialled. Before Binance's 24-hour limit, a handover moves to a new
+    connection while the old one keeps serving, and copies delivered by both are dropped.
 
-    Attributes:
-        WS_URL (str): Default Binance WebSocket URL.
-        REFRESH_INTERVAL (int): Default refresh interval in seconds (23 hours).
+    Use it as an async context manager and iterate over it. Each message is a dict with
+    ``stream`` and ``data``. After stop(), iteration ends once the messages already received
+    have been read. It also ends if the streamer fails, which is logged; one cause is a
+    consumer that falls MAX_QUEUE messages behind.
 
     Args:
-        streams (list[str]): Stream name(s) to subscribe to.
-        ws_base_url (str, optional): WebSocket URL. Defaults to WS_BASE_URL.
-        ws_refresh_interval (float, optional): Refresh interval in seconds.
-            Defaults to WS_REFRESH_INTERVAL.
+        session: Session used to connect.
+        streams: Stream names to subscribe to.
+        ws_base_url: WebSocket server. A path is kept, as in ``wss://fstream.binance.com/market``.
+        ws_refresh_interval: Seconds between handovers.
     """
 
     WS_BASE_URL = "wss://data-stream.binance.vision"
@@ -43,231 +99,109 @@ class BinanceWebsocketStreamer:
         self.ws_base_url = ws_base_url
         self.ws_refresh_interval = ws_refresh_interval
 
-        # Tasks
-        self._ws_task: asyncio.Task[None] | None = None
-        self._msg_task: asyncio.Task[None] | None = None
-        self._new_ws_task: asyncio.Task[None] | None = None
-
-        # Events & queues
         self._stop_event = asyncio.Event()
-        self._duplicate_event = asyncio.Event()
-        self._raw_queue: asyncio.Queue[aiohttp.WSMessage] = asyncio.Queue()
-        self._iterator_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-
-        # Stream duplicate tracking
-        self._last_stream_data: dict[str, dict[str, Any] | None] = dict.fromkeys(self.streams)
-        self._stream_duplicates = dict.fromkeys(self.streams, False)
-        self._last_refresh_time: float | None = None
-
-        # Stream health tracking for watchdog
-        self._last_message_time: dict[str, float | None] = dict.fromkeys(self.streams)
-
-        # Context manager task handle
         self._start_task: asyncio.Task[None] | None = None
+        self._queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(MAX_QUEUE)
 
-    async def _websocket_handler(self, task_name: str) -> None:
-        """Handle WebSocket connection and forward messages to queue."""
-        logger.debug("%s '%s' started", self, task_name)
-        ws: aiohttp.ClientWebSocketResponse | None = None
-        try:
-            # Build combined stream URL
-            url = f"{self.ws_base_url}/stream?streams={'/'.join(self.streams)}"
-            ws = await self.session.ws_connect(url)
-            logger.info("%s '%s' websocket connection established", self, task_name)
-            async for msg in ws:
-                if msg.type != aiohttp.WSMsgType.TEXT:
-                    logger.debug(
-                        "%s '%s': Received unexpected message type: %s",
-                        self,
-                        task_name,
-                        msg,
-                    )
-                    continue
-                await self._raw_queue.put(msg)
-        except asyncio.CancelledError:
-            logger.debug("%s '%s' cancelled", self, task_name)
-        except Exception:
-            logger.exception("%s '%s' error", self, task_name)
-        finally:
-            if ws:
-                await ws.close()
-            logger.debug("%s '%s' finished", self, task_name)
-
-    def _check_all_streams_duplicated(self) -> bool:
-        """Check if all streams have received duplicate messages."""
-        return all(self._stream_duplicates.values())
-
-    def _reset_duplicate_tracking(self) -> None:
-        """Reset duplicate tracking for all streams."""
-        self._stream_duplicates = dict.fromkeys(self.streams, False)
-
-    async def _message_processor(self, task_name: str) -> None:
-        """Process WebSocket messages from queue and signal duplication."""
-        logger.debug("%s '%s' started", self, task_name)
-        try:
-            while True:
-                msg = await self._raw_queue.get()
-                if msg is None:  # Sentinel for shutdown
-                    break
-                data = msg.json()
-
-                # Extract stream name and raw payload from combined stream format
-                stream_name = data.get("stream")
-                if not stream_name:
-                    logger.warning("Message missing 'stream' field: %s", data)
-                    continue
-
-                # Check for duplicates on this specific stream
-                if data == self._last_stream_data[stream_name]:
-                    self._stream_duplicates[stream_name] = True
-                    # Check if all streams have duplicates
-                    if self._check_all_streams_duplicated():
-                        self._duplicate_event.set()
-                    continue
-
-                # Update last seen data for this stream
-                self._last_stream_data[stream_name] = data
-                # Update last message time for watchdog health check
-                self._last_message_time[stream_name] = time.monotonic()
-                await self._iterator_queue.put(data)
-        except asyncio.CancelledError:
-            logger.debug("%s '%s' cancelled", self, task_name)
-        except Exception:
-            logger.exception("%s '%s' error", self, task_name)
-
-    def _create_message_processor_task(self) -> asyncio.Task[None]:
-        """Create a new message processor task."""
-        task_name = f"msg-processor-task-{uuid.uuid4().hex[-5:]}"
-        return asyncio.create_task(self._message_processor(task_name), name=task_name)
-
-    def _create_websocket_handler_task(self) -> asyncio.Task[None]:
-        """Create a new WebSocket handler task."""
-        self._last_refresh_time = time.monotonic()
-        task_name = f"ws-handler-task-{uuid.uuid4().hex[-5:]}"
-        return asyncio.create_task(self._websocket_handler(task_name), name=task_name)
-
-    async def _handle_reconnection(self) -> None:
-        """Handle periodic WebSocket reconnection."""
-        while True:
-            self._duplicate_event.clear()
-            self._reset_duplicate_tracking()
-            self._new_ws_task = self._create_websocket_handler_task()
-            try:
-                await asyncio.wait_for(self._duplicate_event.wait(), timeout=60)
-            except TimeoutError:
-                logger.debug("%s no duplicate event set", self)
-                self._new_ws_task.cancel()
-                continue
-
-            if self._ws_task:
-                self._ws_task.cancel()
-            self._ws_task = self._new_ws_task
-            self._new_ws_task = None
-            break
+        self._recent = {stream: _RecentMessages() for stream in streams}
+        self._not_overlapped: set[str] = set()  # streams a handover still waits for
+        self._overlapped = asyncio.Event()
 
     async def start(self) -> None:
-        """Start streaming"""
+        """Stream until stop() is called. Raises if streaming can't go on."""
+        running = asyncio.create_task(self._run())
+        stopping = asyncio.create_task(self._stop_event.wait())
         try:
-            self._msg_task = self._create_message_processor_task()
-            self._ws_task = self._create_websocket_handler_task()
-
-            await self._main_loop()
-        except Exception:
-            logger.exception("%s unexpected error", self)
+            await asyncio.wait((running, stopping), return_when=asyncio.FIRST_COMPLETED)
+            if running.done():
+                running.result()
+        except* Exception as group:
+            logger.error("%s failed", self, exc_info=group)
             raise
         finally:
-            await self._cleanup()
-
-    async def _main_loop(self) -> None:
-        """Main event loop."""
-        while True:
-            sleep_time = self.ws_refresh_interval
-            if self._last_refresh_time is not None:
-                sleep_time -= time.monotonic() - self._last_refresh_time
-
-            stop_event_wait_task = asyncio.create_task(self._stop_event.wait(), name="stop-event-wait-task")
-
-            tasks = [stop_event_wait_task, self._msg_task, self._ws_task]
-            active_tasks = [t for t in tasks if t is not None]
-
-            try:
-                done, _ = await asyncio.wait(
-                    active_tasks,
-                    timeout=max(0.0, sleep_time),
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
-            except Exception:
-                logger.exception("%s error in main loop wait", self)
-                stop_event_wait_task.cancel()
-                raise
-
-            if self._stop_event.is_set():
-                logger.debug("%s stop event set, exiting main loop", self)
-                break
-
-            stop_event_wait_task.cancel()
-
-            if not done:
-                logger.info("%s performing periodic WebSocket reconnection", self)
-                await self._handle_reconnection()
-                continue
-
-            if self._msg_task in done and self._msg_task is not None:
-                # Check if it failed
-                exc = self._msg_task.exception()
-                if exc:
-                    logger.error("%s message processor failed: %s", self, exc)
-                logger.info("%s restarting message processor", self)
-                # Add a small delay to prevent tight loop if connection fails immediately
-                await asyncio.sleep(0.1)
-                self._msg_task = self._create_message_processor_task()
-
-            if self._ws_task in done and self._ws_task is not None:
-                # Check if it failed
-                exc = self._ws_task.exception()
-                if exc:
-                    logger.error("%s websocket handler failed: %s", self, exc)
-                logger.info("%s restarting websocket handler", self)
-                # Add a small delay to prevent tight loop if connection fails immediately
-                await asyncio.sleep(0.1)
-                self._ws_task = self._create_websocket_handler_task()
-
-    async def _cleanup(self) -> None:
-        """Clean up resources."""
-        tasks = [t for t in [self._msg_task, self._ws_task, self._new_ws_task] if t and not t.done()]
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-        # Shutdown queues after tasks have finished so WebSocket close completes first
-        self._raw_queue.shutdown()
-        self._iterator_queue.shutdown()
-
-    def get_time_since_last_update(self) -> dict[str, float | None]:
-        """Get time since last update for each stream.
-
-        Returns:
-            Dict mapping stream names to time since last update in seconds,
-            or None if no messages have been received yet.
-        """
-        now = time.monotonic()
-        result: dict[str, float | None] = {}
-        for stream, last_time in self._last_message_time.items():
-            if last_time is None:
-                result[stream] = None
-            else:
-                result[stream] = now - last_time
-        return result
+            running.cancel()
+            stopping.cancel()
+            await asyncio.gather(running, stopping, return_exceptions=True)
+            self._queue.shutdown()  # iteration ends once the queue has been read
 
     def stop(self) -> None:
-        """Stop streaming"""
+        """Stop streaming. Messages already received can still be read."""
         self._stop_event.set()
 
-    def __str__(self) -> str:
-        return f"BinanceWebsocketStreamer<{', '.join(self.streams)}>"
+    async def _run(self) -> None:
+        """Keep one connection serving, handing over to a new one every refresh interval."""
+        async with asyncio.TaskGroup() as tasks:  # a failed connection task fails the streamer
+            serving = tasks.create_task(self._stay_connected(asyncio.Event()))
+            while True:
+                await asyncio.sleep(self.ws_refresh_interval)
+                logger.info("%s handing over to a new connection", self)
+                self._overlapped.clear()
+                self._not_overlapped = set(self.streams)
+                connected = asyncio.Event()
+                successor = tasks.create_task(self._stay_connected(connected))
+                try:
+                    async with asyncio.timeout(OVERLAP_WAIT):
+                        await self._overlapped.wait()
+                    logger.info("%s every stream overlapped, closing the old connection", self)
+                except TimeoutError:
+                    await connected.wait()
+                    logger.info("%s new connection is up, closing the old one without a full overlap", self)
+                self._not_overlapped.clear()
+                serving.cancel()
+                serving = successor
 
-    # Enables async iteration
+    async def _stay_connected(self, connected: asyncio.Event) -> None:
+        """Connect and receive messages, redialling until cancelled. *connected* is set while connected."""
+        url = f"{self.ws_base_url.rstrip('/')}/stream?streams={'/'.join(self.streams)}"
+        delay = 0.0
+        while True:
+            connected_at: float | None = None
+            try:
+                async with self.session.ws_connect(url, heartbeat=HEARTBEAT) as ws:
+                    connected_at = time.monotonic()
+                    connected.set()
+                    logger.info("%s connected", self)
+                    async for msg in ws:
+                        if msg.type == aiohttp.WSMsgType.TEXT:
+                            self._receive(msg.data)
+                logger.warning("%s connection lost (code %s, %s)", self, ws.close_code, ws.exception())
+            except (aiohttp.ClientError, TimeoutError, OSError) as e:
+                logger.warning("%s connection failed: %r", self, e)
+            finally:
+                connected.clear()
+
+            if connected_at is not None and time.monotonic() - connected_at >= STABLE_AFTER:
+                delay = 0.0
+            else:
+                delay = min(max(1.0, delay * 2), MAX_BACKOFF)
+            logger.info("%s reconnecting in %.0f s", self, delay)
+            await asyncio.sleep(delay)
+
+    def _receive(self, text: str) -> None:
+        """Queue a message for the consumer, unless it is a copy of a recent one."""
+        try:
+            message = json.loads(text)
+            stream = message["stream"]
+            recent = self._recent[stream]
+            identity = _identity(message["data"], text)
+        except (ValueError, KeyError, TypeError):
+            logger.warning("%s ignoring a message without a known stream: %.200s", self, text)
+            return
+
+        if recent.seen_or_add(identity):
+            if stream in self._not_overlapped:
+                self._not_overlapped.remove(stream)
+                if not self._not_overlapped:
+                    self._overlapped.set()
+            return
+        try:
+            self._queue.put_nowait(message)
+        except asyncio.QueueFull:
+            raise RuntimeError(f"The consumer is {MAX_QUEUE} messages behind") from None
+
+    def __str__(self) -> str:
+        return f"BinanceWebsocketStreamer<{len(self.streams)} streams>"
+
     def __aiter__(self) -> "BinanceWebsocketStreamer":
         return self
 
@@ -282,13 +216,13 @@ class BinanceWebsocketStreamer:
         exc_tb: TracebackType | None,
     ) -> None:
         self.stop()
-        if self._start_task and not self._start_task.done():
-            with contextlib.suppress(Exception):  # already logged inside start()
+        if self._start_task:
+            with contextlib.suppress(Exception):  # already logged by start()
                 await self._start_task
 
     async def __anext__(self) -> dict[str, Any]:
-        """Get the next message from the iterator queue."""
+        """Return the next message."""
         try:
-            return await self._iterator_queue.get()
+            return await self._queue.get()
         except asyncio.QueueShutDown:
             raise StopAsyncIteration from None

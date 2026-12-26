@@ -16,20 +16,20 @@ binance-collector rest <config_path>
 | Module | Responsibility |
 |--------|---------------|
 | `cli.py` | Typer CLI; each command loads its config, builds its collector and a `RunProfile`, then calls `run()` |
-| `runner.py` | `run()` — the service lifecycle shared by every collector: signals, systemd watchdog and status, banner and end summary |
+| `runner.py` | `run()` — the service lifecycle shared by every collector: signals, health checks, systemd watchdog and status, banner and end summary |
 | `logging_setup.py` | Rich logging on a terminal, plain text under systemd; covers the `binance_core` and `sd_notify` loggers too |
 | `config.py` | Pydantic config models (`StreamCollectorConfig`, `RestCollectorConfig`) |
 | `file_handlers.py` | `DatetimeFileHandler` — Gzip JSONL with `{name}/{dt}.jsonl.gz` rotation |
-| `collector/base.py` | `BaseCollector` — the interface `run()` drives (`collect`, `stop`, `health_check`, `items_processed`, `total_bytes_written`) plus shared file handling |
+| `collector/base.py` | `BaseCollector` — the interface `run()` drives (`collect`, `stop`, `stopping`, `health_check`, `items_processed`, `total_bytes_written`) plus shared file handling |
 | `collector/stream.py` | `StreamCollector` — WebSocket real-time data |
 | `collector/rest.py` | `RestCollector` — periodic REST polling |
 
 ## Key Patterns
 
 - **23-hour handover**: Avoids Binance's 24-hour WebSocket limit (implemented in `binance-core`). Why: [ADR-0002](../../docs/adr/0002-overlap-connections-during-handover.md).
-- **Event time for rotation**: Streams use the `E` (event time) field; REST uses poll time.
-- **Systemd watchdog**: Streams must receive data within their per-stream `stale_timeout` (default 10 s); REST must successfully poll within `2x interval + worst-case poll + 60 s`, where the worst-case poll is every attempt timing out plus the longest retry waits (`Retry-After` is capped at 300 s for this). Use the `sd-notify` package for all systemd communication.
-- **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`, including any retry wait. A second signal cancels `collect()` (the run fails with exit 1); after that, signals get their default handling.
+- **Event time for rotation**: Streams use the `E` (event time) field, or the receive time without one; REST uses poll time.
+- **Health checks**: `run()` calls `health_check()` every 10 s, and stops an unhealthy collector and fails. Each stream must be written to within its `stale_timeout`; REST must successfully poll within `2x interval + worst-case poll + 60 s`, where the worst-case poll is every attempt timing out plus the longest retry waits (`Retry-After` is capped at 300 s for this). The systemd watchdog only catches a hung process. Use the `sd-notify` package for all systemd communication.
+- **Graceful shutdown**: `run()` turns SIGINT/SIGTERM/SIGABRT into `collector.stop()`; collectors only need to make `stop()` end `collect()`, including any retry wait. Stream messages already received are still written. A second signal cancels `collect()` (the run fails with exit 1); after that, signals get their default handling.
 - **Failures fail the process**: `collect()` skips bad individual messages but raises on anything unrecoverable (REST: one failed endpoint cancels the rest). Transient REST failures (connection errors, timeouts, invalid JSON, 5xx, 429) are retried inside `_poll_endpoint`. `run()` re-raises and the CLI exits 1, so systemd's `Restart=` restarts the service. Never swallow an exception in `collect()`, and re-raise `asyncio.CancelledError` after cleanup. Why: [ADR-0001](../../docs/adr/0001-fail-the-process-when-collection-breaks.md).
 - **Flushing**: `DatetimeFileHandler` flushes on write, at most once per `flush_interval`: every response for REST, every 10 s for streams (`FLUSH_INTERVAL` in each collector). Why: [ADR-0003](../../docs/adr/0003-flush-streams-every-10-seconds.md).
 - **New file per run**: `DatetimeFileHandler` only writes to files it created. If the file for a date exists, it creates the next part (`{dt}_002.jsonl.gz`). Never append to a file from an earlier run: a crash may have left it unfinished. After a failed write the file is abandoned and the error raised, so the process fails. Why: [ADR-0006](../../docs/adr/0006-start-a-new-file-instead-of-repairing.md).

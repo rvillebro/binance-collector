@@ -53,6 +53,11 @@ class BaseCollector(ABC):
         return self._session
 
     @property
+    def stopping(self) -> bool:
+        """Whether the collector was asked to stop."""
+        return self._stop_event.is_set()
+
+    @property
     def total_bytes_written(self) -> int:
         """Get total bytes written across all file handlers."""
         return sum(handler.total_bytes_written for handler in self.file_handlers.values())
@@ -96,7 +101,7 @@ class BaseCollector(ABC):
 
     @abstractmethod
     def health_check(self) -> bool:
-        """Check if the collector is healthy."""
+        """Return False, and log why, if anything has gone too long without new data."""
         pass
 
     @abstractmethod
