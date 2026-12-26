@@ -16,6 +16,10 @@ import (
 	"github.com/rvillebro/binance-collector/apps/binance-collector-go/internal/websocket"
 )
 
+// streamFlushInterval bounds what a crash loses. On @depth streams 10 s adds about 1% to total
+// file size; flushing every message adds about 10%.
+const streamFlushInterval = 10 * time.Second
+
 // StreamCollector implements the Collector interface for WebSocket streams.
 type StreamCollector struct {
 	cfg           *config.StreamCollectorConfig
@@ -43,7 +47,7 @@ func NewStreamCollector(cfg *config.StreamCollectorConfig, outDir string) (*Stre
 
 	for _, s := range cfg.Streams {
 		pattern := filepath.Join(outDir, s.FilePattern)
-		h, err := filehandler.NewDatetimeFileHandler(s.Name, pattern, s.DTFormat, s.DTTimezone)
+		h, err := filehandler.NewDatetimeFileHandler(s.Name, pattern, s.DTFormat, s.DTTimezone, streamFlushInterval)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create file handler for %s: %w", s.Name, err)
 		}

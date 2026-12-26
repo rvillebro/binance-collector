@@ -183,7 +183,7 @@ func TestCompleteLines_JoinsLinesSplitAcrossWrites(t *testing.T) {
 
 func newTestHandler(t *testing.T, dir string) *DatetimeFileHandler {
 	t.Helper()
-	h, err := NewDatetimeFileHandler("test", filepath.Join(dir, "{dt}.gz"), "2006-01-02", "UTC")
+	h, err := NewDatetimeFileHandler("test", filepath.Join(dir, "{dt}.gz"), "2006-01-02", "UTC", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
