@@ -49,11 +49,8 @@ When a REST response arrived. Decides which file it goes in.
 **Rotation**:
 Moving to a new file when the formatted date changes.
 
+**Part**:
+One of several files for the same name and date. A collector starts a new part each time it restarts.
+
 **Unfinished file**:
-A file whose last gzip member was never closed, usually after a crash.
-
-**Repair**:
-Making an unfinished file safe to append to, keeping every complete line.
-
-**Corrupt file**:
-A file damaged in a way repair can't fix.
+A file whose gzip data was never closed, usually after a crash.

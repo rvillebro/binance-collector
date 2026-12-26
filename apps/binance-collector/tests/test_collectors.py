@@ -5,7 +5,6 @@ import pathlib
 import shutil
 import tempfile
 import time
-import zlib
 from collections.abc import Generator
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -389,39 +388,31 @@ class _OneMessageStreamer(_EndingStreamer):
         raise StopAsyncIteration
 
 
-class TestRestartAfterCrash:
-    """Collectors must leave today's file readable when a killed run left it unfinished."""
-
-    @staticmethod
-    def _leave_unfinished(path: pathlib.Path) -> None:
-        path.parent.mkdir()
-        compressor = zlib.compressobj(wbits=31)
-        path.write_bytes(compressor.compress(b'{"run": 1}\n') + compressor.flush(zlib.Z_SYNC_FLUSH))
-
-    async def test_rest(self, tmp_path: pathlib.Path) -> None:
-        endpoint = RestEndpointConfig(name="depth", path="depth", dt_format="today")
-        file = tmp_path / "depth" / "today.jsonl.gz"
-        self._leave_unfinished(file)
-        collector = RestCollector(endpoints=[endpoint], out_dir=tmp_path)
-
-        async def poll(_: RestEndpointConfig) -> dict[str, int]:
-            await collector.stop()
-            return {"run": 2}
-
-        with patch.object(collector, "_poll_endpoint", side_effect=poll):
-            await asyncio.wait_for(collector.collect(), timeout=5)
-
-        assert gzip.decompress(file.read_bytes()) == b'{"run": 1}\n{"run": 2}\n'
-
-    async def test_stream(self, tmp_path: pathlib.Path) -> None:
-        file = tmp_path / "btc" / "today.jsonl.gz"
-        self._leave_unfinished(file)
-        collector = StreamCollector(
-            streams=[StreamConfig(name="btc", stream="btcusdt@depth", dt_format="today")], out_dir=tmp_path
-        )
-        streamer = _OneMessageStreamer(collector, {"stream": "btcusdt@depth", "data": {"E": 1}})
+class TestWriting:
+    async def test_stream_message_is_written_as_compact_json(self, tmp_path: pathlib.Path) -> None:
+        collector = StreamCollector(streams=[StreamConfig(name="btc", stream="btcusdt@depth")], out_dir=tmp_path)
+        streamer = _OneMessageStreamer(collector, {"stream": "btcusdt@depth", "data": {"E": 1, "b": [["1", "2"]]}})
 
         with patch.object(StreamCollector, "streamer", new=streamer):
             await asyncio.wait_for(collector.collect(), timeout=5)
 
-        assert gzip.decompress(file.read_bytes()) == b'{"run": 1}\n{"E": 1}\n'
+        file = tmp_path / "btc" / "1970-01-01.jsonl.gz"
+        assert gzip.decompress(file.read_bytes()) == b'{"E":1,"b":[["1","2"]]}\n'
+
+    async def test_failed_stream_write_is_raised(self, tmp_path: pathlib.Path) -> None:
+        collector = StreamCollector(streams=[StreamConfig(name="btc", stream="btcusdt@depth")], out_dir=tmp_path)
+        collector.file_handlers["btcusdt@depth"].write = MagicMock(side_effect=OSError("disk full"))
+        streamer = _OneMessageStreamer(collector, {"stream": "btcusdt@depth", "data": {"E": 1}})
+
+        with patch.object(StreamCollector, "streamer", new=streamer), pytest.raises(OSError, match="disk full"):
+            await asyncio.wait_for(collector.collect(), timeout=5)
+
+    def test_every_file_is_closed_even_if_one_fails(self, tmp_path: pathlib.Path) -> None:
+        streams = [StreamConfig(name=n, stream=n) for n in ("a", "b")]
+        collector = StreamCollector(streams=streams, out_dir=tmp_path)
+        collector.file_handlers["a"].close = MagicMock(side_effect=OSError("disk full"))
+        collector.file_handlers["b"].close = MagicMock()
+
+        with pytest.raises(OSError, match="disk full"):
+            collector._close_handlers()
+        collector.file_handlers["b"].close.assert_called_once()

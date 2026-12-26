@@ -59,7 +59,7 @@ Hooks enforce: trailing whitespace, EOF newlines, TOML/JSON validity, Ruff lint+
 ## Conventions
 
 - All Python packages use Ruff (lint + format) and ty for type checking.
-- The on-disk file format (gzip JSONL, `{name}/{dt}` rotation) is consumed downstream: do not change it without a migration plan.
+- The on-disk file format (gzip JSONL, `{name}/{dt}` rotation, numbered parts) is consumed downstream: do not change it without a migration plan.
 - Update documentation when behavior or interfaces change.
 - Keep commit messages focused and descriptive.
 
