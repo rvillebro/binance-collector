@@ -44,6 +44,10 @@ type DatetimeFileHandler struct {
 	currentFilepath string
 
 	totalBytesWritten int64
+
+	// appendable holds the paths known to end with a finished gzip member: checked, or
+	// written by this handler. Any other file is checked and repaired before it is opened.
+	appendable map[string]bool
 }
 
 // NewDatetimeFileHandler creates a new DatetimeFileHandler.
@@ -62,7 +66,23 @@ func NewDatetimeFileHandler(name, pattern, dtFormat, timezone string) (*Datetime
 		filepathPattern: pattern,
 		dtFormat:        dtFormat,
 		location:        loc,
+		appendable:      make(map[string]bool),
 	}, nil
+}
+
+// Prepare repairs the file for dt if a crash left it unfinished. Write does this too, but
+// it reads the whole file, so call Prepare first where a slow Write would hurt. It must
+// not run concurrently with Write.
+func (h *DatetimeFileHandler) Prepare(dt time.Time) error {
+	path := h.getFilepath(dt)
+	// Repair without the lock, so TotalBytesWritten does not block meanwhile.
+	if err := repairUnfinishedGzip(path); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.appendable[path] = true
+	return nil
 }
 
 func (h *DatetimeFileHandler) getFilepath(dt time.Time) string {
@@ -80,6 +100,7 @@ func (h *DatetimeFileHandler) closeCurrent() error {
 	if h.gzipWriter != nil {
 		if err := h.gzipWriter.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("gzip close: %w", err))
+			delete(h.appendable, h.currentFilepath) // its last member is unfinished
 		}
 		h.gzipWriter = nil
 	}
@@ -106,6 +127,13 @@ func (h *DatetimeFileHandler) updateHandle(path string) error {
 		log.Printf("File handler %s: closing previous file: %v", h.name, err)
 	}
 
+	if !h.appendable[path] {
+		if err := repairUnfinishedGzip(path); err != nil {
+			return fmt.Errorf("failed to repair file: %w", err)
+		}
+		h.appendable[path] = true
+	}
+
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		return fmt.Errorf("failed to create directory: %w", err)
 	}
@@ -126,7 +154,8 @@ func (h *DatetimeFileHandler) updateHandle(path string) error {
 // Write writes data to the current file, rotating if necessary.
 //
 // gzip.Writer errors are sticky, so after a failed write or flush the current
-// file is closed and the next Write reopens it, starting a new gzip member.
+// file is closed and the next Write reopens it, repairing it first and starting a
+// new gzip member.
 func (h *DatetimeFileHandler) Write(dt time.Time, data []byte) (int, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -172,6 +172,9 @@ func (c *RestCollector) pollEndpoint(ctx context.Context, ep config.RestEndpoint
 	c.mu.Unlock()
 
 	handler := c.handlers[ep.Name]
+	if err := handler.Prepare(time.Now()); err != nil {
+		log.Printf("Failed to prepare file for %s, will retry on write: %v", ep.Name, err)
+	}
 	ticker := time.NewTicker(time.Duration(ep.PollingInterval * float64(time.Second)))
 	defer ticker.Stop()
 
