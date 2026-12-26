@@ -1,5 +1,4 @@
 import asyncio
-import json
 import logging
 import pathlib
 import time
@@ -9,7 +8,7 @@ from typing import Any
 
 import aiohttp
 
-from binance_collector.collector.base import BaseCollector
+from binance_collector.collector.base import BaseCollector, to_json_line
 from binance_collector.config import RestCollectorConfig, RestEndpointConfig
 
 __all__ = ["RestCollector", "RestEndpointConfig"]
@@ -157,15 +156,13 @@ class RestCollector(BaseCollector):
             file_handler = self.file_handlers.get(endpoint.name)
             if not file_handler:
                 raise ValueError(f"No file handler found for endpoint '{endpoint.name}' ('{endpoint.path}')")
-            await asyncio.to_thread(file_handler.prepare, datetime.now(UTC))
             while not self._stop_event.is_set():
                 iter_start = time.monotonic()
                 response_data = await self._poll_endpoint(endpoint)
                 if response_data is not None:
                     self._last_poll_times[endpoint.name] = time.monotonic()
                     response_time = datetime.now(UTC)
-                    json_line = json.dumps(response_data) + "\n"
-                    file_handler.write(response_time, json_line.encode("utf-8"))
+                    file_handler.write(response_time, to_json_line(response_data))
                     self.items_processed += 1
 
                 wait_time = endpoint.polling_interval - (time.monotonic() - iter_start)

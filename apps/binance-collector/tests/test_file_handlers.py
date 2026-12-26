@@ -1,12 +1,16 @@
 import gzip
 import os
+import resource
 import shutil
 import tempfile
 import zlib
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import pytest
 from binance_collector.file_handlers import (
     CompressedBytesTracker,
     DatetimeFileHandler,
@@ -42,18 +46,6 @@ class TestCompressedBytesTracker:
         tracker.write(b"data3")
 
         assert tracker.bytes_written == 150
-
-    def test_delegates_other_attributes(self) -> None:
-        """Test that other attributes are delegated to the wrapped file."""
-        mock_file = MagicMock()
-        mock_file.mode = "wb"
-        mock_file.flush = MagicMock()
-
-        tracker = CompressedBytesTracker(mock_file)
-
-        assert tracker.mode == "wb"
-        tracker.flush()
-        mock_file.flush.assert_called_once()
 
 
 class TestDatetimeFileHandler:
@@ -238,67 +230,98 @@ class TestDatetimeFileHandler:
         assert expected_file.exists()
         assert expected_file.parent.exists()
 
-    def test_append_mode_preserves_existing_data(self) -> None:
-        """Test that append mode works correctly."""
-        pattern = str(self.temp_path / "append_{dt}.jsonl.gz")
 
-        # First handler writes some data
-        handler1 = DatetimeFileHandler(pattern)
-        dt = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-        data1 = b'{"first": "data"}\n'
+DAY1 = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
+DAY2 = datetime(2024, 1, 16, 12, 0, 0, tzinfo=UTC)
 
-        handler1.write(dt, data1)
-        handler1.close()
 
-        # Second handler should append to the same file
-        handler2 = DatetimeFileHandler(pattern)
-        data2 = b'{"second": "data"}\n'
+class TestParts:
+    """A handler never writes to a file it did not create."""
 
-        handler2.write(dt, data2)
-        handler2.close()
+    def _write(self, pattern: Path, data: bytes, dt_format: str = "%Y-%m-%d") -> None:
+        with DatetimeFileHandler(str(pattern), dt_format=dt_format) as handler:
+            handler.write(DAY1, data)
 
-        # Verify both pieces of data are in the file
-        file_path = self.temp_path / "append_2024-01-15.jsonl.gz"
-        with gzip.open(file_path, "rb") as f:
-            content = f.read()
-            assert data1 in content
-            assert data2 in content
+    def test_each_run_creates_the_next_part(self, tmp_path: Path) -> None:
+        for data in (b"1\n", b"2\n", b"3\n"):
+            self._write(tmp_path / "{dt}.jsonl.gz", data)
 
-    def test_append_mode_byte_tracking_behavior(self) -> None:
-        """Test that byte tracking in append mode only counts new session data."""
-        pattern = str(self.temp_path / "append_tracking_{dt}.jsonl.gz")
+        files = sorted(tmp_path.iterdir())
+        assert [f.name for f in files] == [
+            "2024-01-15.jsonl.gz",
+            "2024-01-15_002.jsonl.gz",
+            "2024-01-15_003.jsonl.gz",
+        ]
+        assert [gzip.decompress(f.read_bytes()) for f in files] == [b"1\n", b"2\n", b"3\n"]
 
-        # First session - create file with some data
-        handler1 = DatetimeFileHandler(pattern)
-        dt = datetime(2024, 1, 15, 12, 0, 0, tzinfo=UTC)
-        data1 = b'{"first": "session"}\n'
+    def test_an_unfinished_file_is_left_untouched(self, tmp_path: Path) -> None:
+        unfinished = tmp_path / "2024-01-15.jsonl.gz"
+        unfinished.write_bytes(gzip.compress(b"before the crash\n")[:-10])
+        before = unfinished.read_bytes()
 
-        handler1.write(dt, data1)
-        handler1.close()
+        self._write(tmp_path / "{dt}.jsonl.gz", b"after\n")
 
-        tracked_bytes_session1 = handler1.total_bytes_written
-        file_path = self.temp_path / "append_tracking_2024-01-15.jsonl.gz"
-        file_size_after_session1 = file_path.stat().st_size
+        assert unfinished.read_bytes() == before
+        assert gzip.decompress((tmp_path / "2024-01-15_002.jsonl.gz").read_bytes()) == b"after\n"
 
-        # First session: tracked bytes should equal file size
-        assert tracked_bytes_session1 == file_size_after_session1
+    def test_part_number_goes_before_the_extension(self, tmp_path: Path) -> None:
+        for _ in range(2):
+            self._write(tmp_path / "{dt}.jsonl.gz", b"1\n", dt_format="%Y.%m.%d")
+            self._write(tmp_path / "all.gz", b"1\n")
 
-        # Second session - append to existing file
-        handler2 = DatetimeFileHandler(pattern)
-        data2 = b'{"second": "session"}\n'
+        assert {f.name for f in tmp_path.iterdir()} == {
+            "2024.01.15.jsonl.gz",
+            "2024.01.15_002.jsonl.gz",
+            "all.gz",
+            "all_002.gz",
+        }
 
-        handler2.write(dt, data2)
-        handler2.close()
+    def test_a_late_message_goes_back_to_the_same_file(self, tmp_path: Path) -> None:
+        with DatetimeFileHandler(str(tmp_path / "{dt}.jsonl.gz")) as handler:
+            handler.write(DAY1, b"1\n")
+            handler.write(DAY2, b"2\n")
+            handler.write(DAY1, b"late\n")
+            handler.write(DAY2, b"3\n")
 
-        tracked_bytes_session2 = handler2.total_bytes_written
-        final_file_size = file_path.stat().st_size
-        size_increase = final_file_size - file_size_after_session1
+        assert {f.name: gzip.decompress(f.read_bytes()) for f in tmp_path.iterdir()} == {
+            "2024-01-15.jsonl.gz": b"1\nlate\n",
+            "2024-01-16.jsonl.gz": b"2\n3\n",
+        }
+        assert handler.total_bytes_written == sum(f.stat().st_size for f in tmp_path.iterdir())
 
-        # Second session: tracked bytes should equal only the size increase, not total file size
-        assert tracked_bytes_session2 == size_increase, (
-            f"Session 2 tracked {tracked_bytes_session2}, but size increase was {size_increase}"
-        )
-        assert tracked_bytes_session2 < final_file_size, "Session 2 tracking should be less than total file size"
+
+@contextmanager
+def _file_size_limit(limit: int) -> Generator[None]:
+    """Make the operating system refuse to grow any file past *limit* bytes, as a stand-in for a full disk."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (limit, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+class TestFailedWrite:
+    def test_the_file_is_abandoned_and_later_writes_stay_readable(self, tmp_path: Path) -> None:
+        handler = DatetimeFileHandler(str(tmp_path / "{dt}.jsonl.gz"))
+        handler.write(DAY1, b"1\n")
+        with _file_size_limit(100), pytest.raises(OSError):
+            handler.write(DAY1, os.urandom(1000))
+        handler.write(DAY1, b"2\n")
+        handler.close()
+
+        first = (tmp_path / "2024-01-15.jsonl.gz").read_bytes()
+        assert zlib.decompressobj(wbits=31).decompress(first).startswith(b"1\n")
+        assert gzip.decompress((tmp_path / "2024-01-15_002.jsonl.gz").read_bytes()) == b"2\n"
+
+    def test_a_file_that_never_got_data_is_deleted(self, tmp_path: Path) -> None:
+        handler = DatetimeFileHandler(str(tmp_path / "{dt}.jsonl.gz"), flush_interval=10)
+        for limit in (0, 5):
+            with _file_size_limit(limit), pytest.raises(OSError):
+                handler.write(DAY1, b"1\n")
+        handler.close()
+
+        assert list(tmp_path.iterdir()) == []
 
 
 class TestFlushing:
