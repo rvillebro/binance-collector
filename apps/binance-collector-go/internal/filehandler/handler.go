@@ -36,12 +36,15 @@ type DatetimeFileHandler struct {
 	filepathPattern string
 	dtFormat        string
 	location        *time.Location
+	flushInterval   time.Duration
+	now             func() time.Time // replaced in tests
 
 	mu              sync.Mutex
 	currentFile     *os.File
 	gzipWriter      *gzip.Writer
 	currentTracker  *tracker
 	currentFilepath string
+	lastFlush       time.Time // of the current file; zero until its first flush
 
 	totalBytesWritten int64
 
@@ -51,7 +54,12 @@ type DatetimeFileHandler struct {
 }
 
 // NewDatetimeFileHandler creates a new DatetimeFileHandler.
-func NewDatetimeFileHandler(name, pattern, dtFormat, timezone string) (*DatetimeFileHandler, error) {
+//
+// A write also flushes to the operating system if flushInterval has passed since the last
+// flush (0 flushes every write), so a killed process loses little data. Each flush makes
+// the file slightly larger. There is no timer: data written since the last flush waits for
+// the next write or for Close.
+func NewDatetimeFileHandler(name, pattern, dtFormat, timezone string, flushInterval time.Duration) (*DatetimeFileHandler, error) {
 	if strings.ContainsAny(name, `/\`) {
 		return nil, fmt.Errorf("name cannot contain path separators: %q", name)
 	}
@@ -66,6 +74,8 @@ func NewDatetimeFileHandler(name, pattern, dtFormat, timezone string) (*Datetime
 		filepathPattern: pattern,
 		dtFormat:        dtFormat,
 		location:        loc,
+		flushInterval:   flushInterval,
+		now:             time.Now,
 		appendable:      make(map[string]bool),
 	}, nil
 }
@@ -115,6 +125,7 @@ func (h *DatetimeFileHandler) closeCurrent() error {
 		h.currentFile = nil
 	}
 	h.currentFilepath = ""
+	h.lastFlush = time.Time{}
 	return errors.Join(errs...)
 }
 
@@ -151,7 +162,8 @@ func (h *DatetimeFileHandler) updateHandle(path string) error {
 	return nil
 }
 
-// Write writes data to the current file, rotating if necessary.
+// Write writes data to the current file, rotating if necessary. The data is on disk once
+// it has been flushed; see NewDatetimeFileHandler.
 //
 // gzip.Writer errors are sticky, so after a failed write or flush the current
 // file is closed and the next Write reopens it, repairing it first and starting a
@@ -173,10 +185,14 @@ func (h *DatetimeFileHandler) Write(dt time.Time, data []byte) (int, error) {
 		return n, fmt.Errorf("failed to write to gzip writer: %w", err)
 	}
 
-	// Flush after write for durability (trades performance for reliability)
-	if err := h.gzipWriter.Flush(); err != nil {
-		_ = h.closeCurrent()
-		return n, fmt.Errorf("failed to flush gzip writer: %w", err)
+	// The first write to an opened file always flushes. A write that is only buffered can't
+	// fail, so without this a full disk would look healthy between the failing flushes.
+	if now := h.now(); h.lastFlush.IsZero() || now.Sub(h.lastFlush) >= h.flushInterval {
+		if err := h.gzipWriter.Flush(); err != nil {
+			_ = h.closeCurrent()
+			return n, fmt.Errorf("failed to flush gzip writer: %w", err)
+		}
+		h.lastFlush = now
 	}
 
 	return n, nil

@@ -27,6 +27,8 @@ const (
 	defaultRetryAfter = 60.0
 	// maxRetryAfter caps a Retry-After wait so the health check can bound how long one poll may take.
 	maxRetryAfter = 300.0
+	// restFlushInterval flushes every response: polls are infrequent, so it costs almost nothing.
+	restFlushInterval = 0
 )
 
 // errResponseTooLarge marks a 2xx body over maxResponseBytes; retrying would not help.
@@ -57,7 +59,7 @@ func NewRestCollector(cfg *config.RestCollectorConfig, outDir string) (*RestColl
 	handlers := make(map[string]*filehandler.DatetimeFileHandler, len(cfg.Endpoints))
 	for _, ep := range cfg.Endpoints {
 		pattern := filepath.Join(outDir, ep.FilePattern)
-		h, err := filehandler.NewDatetimeFileHandler(ep.Name, pattern, ep.DTFormat, ep.DTTimezone)
+		h, err := filehandler.NewDatetimeFileHandler(ep.Name, pattern, ep.DTFormat, ep.DTTimezone, restFlushInterval)
 		if err != nil {
 			return nil, fmt.Errorf("failed to create file handler for %s: %w", ep.Name, err)
 		}

@@ -139,3 +139,41 @@ func TestStreamCollector_NoHealthCheckWhilePreparing(t *testing.T) {
 		t.Errorf("expected a failure once preparing is over: %v", err)
 	}
 }
+
+// Streams buffer for up to streamFlushInterval; REST responses must be on disk at once.
+func TestCollectors_FlushIntervals(t *testing.T) {
+	now := time.Now()
+	line := []byte("{\"some\":\"data\"}\n")
+	rest, err := NewRestCollector(makeRestConfig("http://localhost", ""), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rest.closeHandlers()
+	stream, err := NewStreamCollector(testStreamConfig("btcusdt"), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.closeHandlers()
+
+	for name, tc := range map[string]struct {
+		handler interface {
+			Write(time.Time, []byte) (int, error)
+			TotalBytesWritten() int64
+		}
+		reachesDisk bool
+	}{
+		"rest":   {rest.handlers["test"], true},
+		"stream": {stream.handlers["btcusdt@aggTrade"], false},
+	} {
+		if _, err := tc.handler.Write(now, line); err != nil { // always flushed
+			t.Fatal(err)
+		}
+		before := tc.handler.TotalBytesWritten()
+		if _, err := tc.handler.Write(now, line); err != nil {
+			t.Fatal(err)
+		}
+		if got := tc.handler.TotalBytesWritten() > before; got != tc.reachesDisk {
+			t.Errorf("%s: second write reached disk = %v, want %v", name, got, tc.reachesDisk)
+		}
+	}
+}

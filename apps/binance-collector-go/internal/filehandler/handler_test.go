@@ -16,7 +16,7 @@ func TestDatetimeFileHandler(t *testing.T) {
 	pattern := filepath.Join(tmpDir, "{name}/{dt}.jsonl.gz")
 
 	// Use Go's time format for testing
-	handler, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC")
+	handler, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC", 0)
 	if err != nil {
 		t.Fatalf("failed to create handler: %v", err)
 	}
@@ -58,7 +58,7 @@ func TestDatetimeFileHandler(t *testing.T) {
 func TestDatetimeFileHandler_ConcurrentWrites(t *testing.T) {
 	tmpDir := t.TempDir()
 	pattern := filepath.Join(tmpDir, "{name}/{dt}.jsonl.gz")
-	h, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC")
+	h, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC", 0)
 	if err != nil {
 		t.Fatalf("failed to create handler: %v", err)
 	}
@@ -118,7 +118,7 @@ func verifyFile(t *testing.T, path string, expected []byte) {
 func TestDatetimeFileHandler_RecoversAfterOpenFailure(t *testing.T) {
 	tmpDir := t.TempDir()
 	pattern := filepath.Join(tmpDir, "{name}/{dt}.jsonl.gz")
-	h, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC")
+	h, err := NewDatetimeFileHandler("test", pattern, "2006-01-02", "UTC", 0)
 	if err != nil {
 		t.Fatalf("failed to create handler: %v", err)
 	}
