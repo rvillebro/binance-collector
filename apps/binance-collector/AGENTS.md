@@ -1,4 +1,4 @@
-# Binance Collector (Python)
+# Binance Collector
 
 Async Python data collection service for Binance. Designed for long-running service stability.
 

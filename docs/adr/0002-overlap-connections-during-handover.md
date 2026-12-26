@@ -4,4 +4,4 @@ Binance closes every WebSocket connection after 24 hours, and stream messages mi
 
 Duplicate detection must cope with one connection running behind the other, so it compares against a window of recent payloads (1024 per stream), not just the last one.
 
-Source: #6. #7 tracks how far each collector follows this.
+Source: #6. The Python collector does not fully follow this yet; #7 tracks the gaps.
